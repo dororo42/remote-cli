@@ -26,13 +26,17 @@ public sealed class SessionOrigin {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll", EntryPoint = "CloseHandle")] static extern bool CloseSnapshot(IntPtr handle);
     /// Every process and its parent, as they are at this moment: one look at the system for all of them.
-    public static Dictionary<int, int> Parents() {
+    public static Dictionary<int, int> Parents() { return Parents(null); }
+    internal static Dictionary<int, int> Parents(Action<int, int, string> visit) {
         var map = new Dictionary<int, int>();
         IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
         if (snapshot == new IntPtr(-1)) return map;
         try {
             var entry = new ProcessEntry { size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
-            if (Process32FirstW(snapshot, ref entry)) do { map[(int)entry.processId] = (int)entry.parentId; } while (Process32NextW(snapshot, ref entry));
+            if (Process32FirstW(snapshot, ref entry)) do {
+                map[(int)entry.processId] = (int)entry.parentId;
+                if (visit != null) visit((int)entry.processId, (int)entry.parentId, entry.file);
+            } while (Process32NextW(snapshot, ref entry));
         } finally { CloseSnapshot(snapshot); }
         return map;
     }
@@ -214,9 +218,10 @@ public sealed class ClaudeSessions {
 }
 // Read-only ownership checks run outside the terminal input/report lock.
 public sealed class CodexSessions {
+    readonly ProcessCommands commands = new ProcessCommands();
     public sealed class Owner : LockOwner { }
     readonly object gate = new object();
-    Dictionary<string, Owner> cached = new Dictionary<string, Owner>(StringComparer.OrdinalIgnoreCase);
+    Dictionary<string, Owner> cached;       // null until the first look at the locks has finished
     bool refreshing;
     DateTime next = DateTime.MinValue;
     public static string Home { get { return Environment.GetEnvironmentVariable("CODEX_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex"); } }
@@ -225,6 +230,9 @@ public sealed class CodexSessions {
         return Path.Combine(Home, "thread-writer-locks", id + ".lock");
     }
     public static Owner Inspect(string id, Dictionary<int, int> parents = null) {
+        return Inspect(id, parents, new ProcessCommands());
+    }
+    static Owner Inspect(string id, Dictionary<int, int> parents, ProcessCommands commands) {
         string path = LockPath(id); bool? held = SessionLocks.Held(path);
         if (held == false) return new Owner { Known = true, Host = "", Reason = "" };
         if (held == null) return new Owner { Reason = "无法核实写入锁，请在电脑结束会话后重试，或在手机新开副本" };
@@ -234,9 +242,7 @@ public sealed class CodexSessions {
             if (holder == null) return result;
             result.Pid = holder.Pid; result.Started = holder.Started;
             if (!String.Equals(holder.ProcessName, "codex", StringComparison.OrdinalIgnoreCase)) return result;
-            string command = "";
-            using (var search = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + holder.Pid))
-            using (var rows = search.Get()) foreach (ManagementObject row in rows) using (row) command = Convert.ToString(row["CommandLine"]);
+            string command = commands.Read(holder.Pid, holder.Started);
             if (String.IsNullOrWhiteSpace(command)) return result;
             var origin = SessionOrigin.Inspect(holder.Pid, parents); result.Origin = origin.Name;
             if (origin.Remote) {
@@ -261,20 +267,26 @@ public sealed class CodexSessions {
             var fresh = new Dictionary<string, Owner>(StringComparer.OrdinalIgnoreCase);
             try {
                 string folder = Path.Combine(Home, "thread-writer-locks");
-                if (Directory.Exists(folder)) {
-                    var parents = SessionOrigin.Parents();
-                    foreach (string path in Directory.GetFiles(folder, "*.lock")) {
-                        string id = Path.GetFileNameWithoutExtension(path);
-                        if (SessionLocks.IsUuid(id)) fresh[id] = Inspect(id, parents);
-                    }
+                string[] files = Directory.Exists(folder) ? Directory.GetFiles(folder, "*.lock") : new string[0];
+                // The process tree is read only when a lock is there to be judged: most of the time none is.
+                var parents = files.Length > 0 ? SessionOrigin.Parents() : null;
+                foreach (string path in files) {
+                    string id = Path.GetFileNameWithoutExtension(path);
+                    if (SessionLocks.IsUuid(id)) fresh[id] = Inspect(id, parents, commands);
                 }
+                commands.Retain(new HashSet<int>(fresh.Values.Select(o => o.Pid)));
                 lock (gate) cached = fresh;
             } catch { /* Keep the last verified snapshot; actions always recheck. */ }
             finally { lock (gate) refreshing = false; }
         });
     }
     public Owner Get(string id) {
-        lock (gate) { Owner owner; return cached.TryGetValue(id, out owner) ? owner : new Owner { Known = !File.Exists(LockPath(id)), Reason = "正在确认电脑会话的归属，请稍后刷新" }; }
+        lock (gate) {
+            Owner owner;
+            if (cached != null) return cached.TryGetValue(id, out owner) ? owner : new Owner { Known = true, Host = "", Reason = "" };
+            // Before the first look has finished, only a conversation without a lock is known to be free.
+            return new Owner { Known = !File.Exists(LockPath(id)), Reason = "正在确认电脑会话的归属，请稍后刷新" };
+        }
     }
     public static void Takeover(string id, IEnumerable<int> protectedRoots, Dictionary<int, int> parents) {
         SessionLocks.Takeover(() => Inspect(id, parents), LockPath(id), protectedRoots, parents,
