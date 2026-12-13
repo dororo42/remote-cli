@@ -92,8 +92,48 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         for thread in threads:
             thread.join()
 
+    def _relay_local(self, target):
+        """Forward an absolute-form loopback request unchanged to the CLI."""
+        port = target.port or 80
+        try:
+            upstream = socket.create_connection((target.hostname, port), timeout=10)
+        except OSError as exc:
+            self.send_error(502, str(exc))
+            return
+        # Keep the original Host header: the CLI accepts only
+        # 127.0.0.1:<port> or localhost:<port> and rejects anything else.
+        request_line = f"{self.command} {target.path or '/'} HTTP/1.1\r\n"
+        headers = "".join(f"{k}: {v}\r\n" for k, v in self.headers.items()
+                          if k.lower() not in ("proxy-connection", "connection"))
+        body = b""
+        length = int(self.headers.get("Content-Length") or 0)
+        if length:
+            body = self.rfile.read(length)
+        upstream.sendall((request_line + headers + "Connection: close\r\n\r\n").encode("latin-1") + body)
+        response = b""
+        while True:
+            chunk = upstream.recv(65536)
+            if not chunk:
+                break
+            response += chunk
+        upstream.close()
+        if not response:
+            self.send_error(502, "no response from local callback server")
+            return
+        self.connection.sendall(response)
+        # We wrote the raw response, so suppress the base handler's reply.
+        self.close_connection = True
+
     def _forward(self):
         target = urllib.parse.urlsplit(self.path)
+        # A browser with this proxy set sends the CLI's callback as a plain
+        # absolute-form URL: `GET http://127.0.0.1:<port>/callback`. The CLI
+        # listens on 127.0.0.1 with a Host-header check, so relay the request
+        # to that same address unchanged (we already run on this computer).
+        # Only loopback is allowed here: Huawei itself is reached by CONNECT.
+        if target.scheme == "http" and target.hostname in ("127.0.0.1", "localhost"):
+            self._relay_local(target)
+            return
         if target.scheme not in ("http", "https") or not self._allowed(target.hostname or ""):
             self.send_error(403, "host not allowed")
             return

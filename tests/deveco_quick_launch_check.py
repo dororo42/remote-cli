@@ -47,4 +47,8 @@ assert '"deveco": "DevEco"' in relay, "relay must label deveco"
 assert "ALLOWED_HOSTS" in proxy and "devecostudio.huawei.com" in proxy, "LAN login proxy must be scoped to Huawei hosts"
 assert "do_CONNECT" in proxy and "_relay" in proxy, "LAN login proxy must tunnel HTTPS"
 
-print("DevEco guards passed: command alias key, no dead tile, LAN login proxy scoped")
+lan = text("tools/deveco_login_lan.sh")
+assert "portproxy" in lan and "socat" in lan and "TCP-LISTEN" in lan, \
+    "LAN login helper must print the Windows portproxy command and relay TCP on Linux"
+
+print("DevEco guards passed: command alias key, no dead tile, LAN port-map login ready")
