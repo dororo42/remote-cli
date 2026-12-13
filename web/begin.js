@@ -8,7 +8,7 @@
 (() => {
   'use strict';
   const page = window.RemoteCliPage, { $, el, ICON, TOOLS, api, newId, toast, openSheet } = page;
-  const APPS = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', gemini: 'Gemini', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro', copilot: 'Copilot', pi: 'Pi', deveco: 'DevEco' };
+  const APPS = { codex: 'Codex', claude: 'Claude', agy: 'Antigravity', gemini: 'Gemini', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro', copilot: 'Copilot', pi: 'Pi' };
   const CHAT_ORDER = ['codex', 'claude', 'agy', 'gemini', 'opencode', 'cursor', 'cline', 'kiro', 'copilot', 'pi'];
   // what the computer offers: conversations (app) and terminals (term). Where the computer runs no
   // conversation of a tool, 应用 opens that tool's desktop app on the computer instead.
