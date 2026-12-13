@@ -82,7 +82,7 @@ _session_re = {
     "kiro": _safe_session,
     "copilot": _safe_session,
 }
-SESSION_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "kiro", "copilot")
+SESSION_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "kiro", "copilot", "deveco")
 
 
 def session_id_ok(tool, session):
@@ -99,7 +99,7 @@ UPDATE_ACTION = "update"      # the program on the computer looks for a newer ve
 MAX_TERMINALS, MAX_HISTORY, OUTPUT_LIMIT, CLOSED_LIMIT = 16, 12, 2_000_000, 300_000
 LABELS = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity CLI", "gemini": "Gemini CLI",
           "opencode": "OpenCode", "cursor": "Cursor Agent", "qoder": "Qoder", "cline": "Cline",
-          "pi": "Pi", "kiro": "Kiro CLI", "copilot": "Copilot CLI", "shell": "PowerShell"}
+          "pi": "Pi", "kiro": "Kiro CLI", "copilot": "Copilot CLI", "deveco": "DevEco", "shell": "PowerShell"}
 OP_SECONDS = 120
 
 

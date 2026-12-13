@@ -9,7 +9,7 @@
   const $ = id => document.getElementById(id);
   const native = window.RemoteCliNative || null;
   const bridge = () => window.ProjectTerminal;
-  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi' };
+  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi', deveco: 'DevEco' };
   const CHAT_TOOLS = Object.keys(TOOLS);
   const iconOf = tool => ['claude', 'codex', 'agy'].includes(tool) ? tool : 'spark';
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');

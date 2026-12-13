@@ -504,6 +504,15 @@ class Pure(unittest.TestCase):
             with self.assertRaises(agent.OpError, msg=given):
                 agent.find_file(root, given)
 
+    def test_deveco_quick_launch(self):
+        # DevEco Code ships a plain-JS CLI on Linux (the native agent has no
+        # linux-x64 binary). The launch tile must point at a program that
+        # actually runs, not at the stub that only prints an error.
+        self.assertEqual(agent.tool_argv("deveco", "/b/devecocli", "", False, "", False), ["/b/devecocli"])
+        self.assertEqual(agent.tool_argv("deveco", "/b/devecocli", "", False, "read", False), ["/b/devecocli"])
+        self.assertEqual(agent.TOOL_LABELS["deveco"], "DevEco")
+        self.assertTrue(callable(agent.find_tool))
+
     def test_tool_argv(self):
         sid = "11111111-2222-3333-4444-555555555555"
         self.assertEqual(agent.tool_argv("claude", "/b/claude", sid, False, "", True), ["/b/claude", "--session-id", sid])
