@@ -39,4 +39,10 @@ assert "deveco: svg(" in app, "web must have a deveco icon"
 assert "deveco: 'DevEco'" in begin, "begin must name deveco as an app"
 assert "deveco: 'DevEco'" in terminal, "terminal page must label deveco sessions"
 
-print("DevEco quick launch guards passed: agent, relay and phone page agree")
+# The LAN login proxy must stay scoped to Huawei hosts and relay CONNECT
+# tunnels (the callback is decided by the source IP, not by a rewritten Host).
+proxy = text("tools/deveco_login_proxy.py")
+assert "ALLOWED_HOSTS" in proxy and "devecostudio.huawei.com" in proxy, "LAN login proxy must be scoped to Huawei hosts"
+assert "do_CONNECT" in proxy and "_relay" in proxy, "LAN login proxy must tunnel HTTPS to keep the callback on this host"
+
+print("DevEco quick launch guards passed: agent, relay, phone page and LAN login proxy agree")
