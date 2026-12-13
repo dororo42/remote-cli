@@ -33,7 +33,10 @@ if [ -z "$PORT" ]; then
     printf '#!/bin/sh\nprintf "%%s\\n" "$*" > /tmp/deveco-url.txt\n' > /tmp/deveco-bin/xdg-open
     chmod +x /tmp/deveco-bin/xdg-open
   fi
-  printf '\n' | DEVECO_CLI_DEBUG=1 devecocli auth login > "/tmp/deveco-login.log" 2>&1 &
+  # The CLI's axios reads ALL_PROXY and rejects socks5:// with ERR_BAD_OPTION.
+  # Huawei is directly reachable here, so log in with the proxy vars unset.
+  printf '\n' | env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+    DEVECO_CLI_DEBUG=1 devecocli auth login > "/tmp/deveco-login.log" 2>&1 &
   echo "Waiting for the CLI to print its login URL..."
   for i in $(seq 1 40); do
     URL=$(cat /tmp/deveco-url.txt 2>/dev/null || true)

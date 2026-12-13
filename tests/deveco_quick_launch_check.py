@@ -44,5 +44,6 @@ assert "ALLOWED_HOSTS" in proxy and "devecostudio.huawei.com" in proxy, "proxy m
 assert "do_CONNECT" in proxy and "_relay_local" in proxy, "proxy must tunnel HTTPS and relay loopback callbacks"
 lan = text("tools/deveco_login_lan.sh")
 assert "portproxy" in lan and "socat" in lan and "TCP-LISTEN" in lan, "LAN helper must print Windows mapping and relay TCP"
+assert "-u ALL_PROXY" in lan and "-u HTTPS_PROXY" in lan, "login must unset proxy vars: axios rejects socks5 ALL_PROXY with ERR_BAD_OPTION"
 
 print("DevEco bridge guards passed: no dead tool/tile/alias, opencode skill + LAN login kept")
