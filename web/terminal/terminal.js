@@ -510,36 +510,10 @@
     return '发送 ' + item.text;
   }
 
-  // Command aliases offered by the computer itself. devecocli is a one-shot
-  // CLI (no interactive prompt), so its shortcut types a command into the
-  // current terminal instead of opening a terminal that would exit at once.
-  // It is kept outside customKeys: the user's own keys stay editable and a
-  // reinstall never drops or rewrites them.
-  const ALIAS_KEYS = [{ label: 'DevEco', tool: 'deveco', text: 'devecocli ', title: '输入 DevEco Code 命令（HarmonyOS）' }];
-  function hasTool(tool) {
-    try {
-      const device = (window.RemoteCliPage && window.RemoteCliPage.data && window.RemoteCliPage.data.device) || {};
-      return (device.tools || []).includes(tool);
-    } catch (error) { return false; }
-  }
-  function aliasButton(alias) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'custom alias';
-    button.textContent = alias.label;
-    button.title = alias.title + ' · 点击输入';
-    button.setAttribute('aria-label', alias.label + ' ' + alias.title + '，点击输入命令');
-    button.addEventListener('click', () => send(alias.text));
-    keepFocus(button);
-    return button;
-  }
   function renderKeys() {
     const host = document.querySelector('#custom-keys');
     if (!host) return;
     host.replaceChildren();
-    for (const alias of ALIAS_KEYS) {
-      if (hasTool(alias.tool)) host.append(aliasButton(alias));
-    }
     for (const item of customKeys) {
       const button = document.createElement('button');
       button.type = 'button';
@@ -951,7 +925,7 @@
       // its project; one that took on a conversation outside every project runs in that conversation's folder
       const agyShell = tool === 'shell' && (/^Antigravity CLI(?:\s|$|·)/.test(t.title || '') || agyIds.has(t.id));
       const shownTool = agyShell ? 'agy' : tool;
-      const toolName = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', opencode: 'OpenCode', qoder: 'Qoder', cline: 'Cline', pi: 'Pi', deveco: 'DevEco', shell: plain }[shownTool] || shownTool;
+      const toolName = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', opencode: 'OpenCode', qoder: 'Qoder', cline: 'Cline', pi: 'Pi', shell: plain }[shownTool] || shownTool;
       const where = toolName + ' · ' + (t.dir || String(t.folder || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop());
       // Someone else's size on the screen means the terminal is open in another place too.
       const hideShared = !(running && elsewhere);

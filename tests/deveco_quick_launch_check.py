@@ -1,9 +1,10 @@
-"""Guard the DevEco shortcut end to end, without needing a browser.
+"""Guard the DevEco-to-opencode bridge, without needing a browser.
 
-devecocli is a one-shot CLI: it prints help and exits, so it must NOT appear
-as a "new conversation" tile (which opens a terminal expecting a session).
-Instead the computer advertises deveco in its tools and the terminal key strip
-offers a DevEco command alias that types `devecocli ` into the current shell.
+DevEco Code is an OpenCode derivative whose HarmonyOS toolchain is rejected on
+Linux. This computer therefore exposes NO deveco tool/tile/alias: opencode and
+codex carry a Linux-aware deveco-cli skill instead, and the LAN login helper is
+kept for the few auth commands that do work. This guard pins that decision so
+a future change cannot silently reintroduce a dead DevEco tile.
 """
 
 from pathlib import Path
@@ -20,35 +21,28 @@ relay = text("relay/relay.py")
 app = text("web/app.js")
 begin = text("web/begin.js")
 terminal = text("web/terminal/terminal.js")
+
+# No DevEco tool anywhere in the UI chain: no advertised tool, no tile, no
+# alias key, no label. HarmonyOS work is handled by opencode + the skill.
+assert "deveco" not in agent.lower(), "agent must not advertise a deveco tool"
+assert "deveco" not in relay.lower(), "relay must not carry deveco tool tables"
+for path, source in (("web/app.js", app), ("web/begin.js", begin),
+                     ("web/terminal/terminal.js", terminal)):
+    assert "deveco" not in source.lower(), f"{path} must not mention a deveco tool"
+for path in ("web/me.js", "web/ui/switch.js", "web/ui/work.js", "web/chat/chat.js",
+             "web/team-defaults.js", "web/terminal/bridge.js", "web/terminal/companion.js"):
+    assert "deveco" not in text(path).lower(), f"{path} must not have deveco labels"
+begin_apps = begin.split("const APPS = {")[1].split("};")[0]
+assert "deveco" not in begin_apps, "no DevEco launch tile"
+
+# The bridge lives in the AI tools' skill directories (user config, not repo):
+# checked by the shell command in the handoff, not asserted here (outside ROOT).
+
+# The LAN login helper and proxy stay: auth still works on Linux.
 proxy = text("tools/deveco_login_proxy.py")
-
-# The Linux native agent has no x64 binary: the computer must advertise the
-# runnable devecocli program under the deveco tool name.
-assert '"deveco": "devecocli"' in agent, "agent must map deveco to the runnable devecocli program"
-assert '"deveco") if find_tool(t)' in agent, "agent must advertise deveco when its program is found"
-assert '"deveco": "DevEco"' in agent, "agent must label deveco"
-
-# deveco must NOT be a conversation tile: app.js TOOLS drives the launch grid
-# and begin.js APPS names those tiles. A tile would open a terminal that exits.
-tools_map = app.split("const TOOLS = {")[1].split("};")[0]
-assert "deveco" not in tools_map, "deveco must not be a launch-grid tool (devecocli is not a session)"
-assert "deveco" not in begin.split("const APPS = {")[1].split("};")[0], "deveco must not be an app tile"
-
-# The terminal key strip offers the typed command alias, gated on the tool.
-assert "ALIAS_KEYS" in terminal and "devecocli " in terminal, "terminal must offer the DevEco command alias key"
-assert "deveco" in terminal.split("ALIAS_KEYS")[1].split("];")[0], "alias key must be tied to the deveco tool"
-assert "hasTool" in terminal and "device.tools" in terminal, "alias key must check the computer has deveco"
-
-# relay tables still describe the tool for titles/statistics.
-assert '"deveco"' in relay.split("SESSION_TOOLS = (")[1].split(")")[0], "relay must accept deveco session ids"
-assert '"deveco": "DevEco"' in relay, "relay must label deveco"
-
-# The LAN login proxy must stay scoped and tunnel HTTPS.
-assert "ALLOWED_HOSTS" in proxy and "devecostudio.huawei.com" in proxy, "LAN login proxy must be scoped to Huawei hosts"
-assert "do_CONNECT" in proxy and "_relay" in proxy, "LAN login proxy must tunnel HTTPS"
-
+assert "ALLOWED_HOSTS" in proxy and "devecostudio.huawei.com" in proxy, "proxy must be scoped to Huawei"
+assert "do_CONNECT" in proxy and "_relay_local" in proxy, "proxy must tunnel HTTPS and relay loopback callbacks"
 lan = text("tools/deveco_login_lan.sh")
-assert "portproxy" in lan and "socat" in lan and "TCP-LISTEN" in lan, \
-    "LAN login helper must print the Windows portproxy command and relay TCP on Linux"
+assert "portproxy" in lan and "socat" in lan and "TCP-LISTEN" in lan, "LAN helper must print Windows mapping and relay TCP"
 
-print("DevEco guards passed: command alias key, no dead tile, LAN port-map login ready")
+print("DevEco bridge guards passed: no dead tool/tile/alias, opencode skill + LAN login kept")

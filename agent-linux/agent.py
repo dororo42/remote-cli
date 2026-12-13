@@ -193,11 +193,7 @@ UPLOAD_ACTIONS = ("file_upload_start", "file_upload_chunk", "file_upload_finish"
 FILE_ACTIONS = ("file_list", "file_read", "file_find") + UPLOAD_ACTIONS
 FILE_PIECE = 737280     # bytes of a file in one answer, as the Windows agent cuts them
 FILE_ENTRIES = 3000     # entries of a folder in one answer
-TOOL_LABELS = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "qoder": "Qoder", "cline": "Cline", "pi": "Pi", "deveco": "DevEco"}
-# DevEco Code's native agent has no linux-x64 binary; its bundled devecocli is
-# a plain-JS CLI that runs here. The launch tile is named deveco (as on other
-# platforms) but starts this program, so a tap never opens the broken stub.
-TOOL_PROGRAMS = {"deveco": "devecocli"}
+TOOL_LABELS = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "qoder": "Qoder", "cline": "Cline", "pi": "Pi"}
 FEATURES = ["terminal-exit", "files", "file-upload", "file-find", "tasks", "attachments", "file-attachments", "peek", "marks", "delete", "end", "work", "chat", "osc-7501", "chains", "brief", "schedule-days", "handover", "reopen", "teams", "teams-v2", "teams-grouped",
             "teams-roster"]
 # A roster picks which tools fill the roles here. Model and thinking-effort
@@ -562,7 +558,6 @@ def said_pi(path):
 
 def find_tool(name):
     """The program `claude` or `codex` of this user, or None."""
-    name = TOOL_PROGRAMS.get(name, name)
     home = os.path.expanduser("~")
     folders = [f for f in os.environ.get("PATH", "").split(os.pathsep) if f]
     folders += [os.path.join(home, f) for f in TOOL_DIRS] + ["/usr/local/bin"]
@@ -598,9 +593,6 @@ def tool_argv(tool, launcher, session, history, mode, fresh):
         # --id only continues; a new conversation is named by cline itself, like codex's
         args = ["--id", session] if session else []
         args += ["--plan"] if mode == "read" else []   # the default is act, already approving
-    elif tool == "deveco":
-        # devecocli has no conversation flags: each launch is a fresh HarmonyOS CLI session
-        args = []
     else:
         args = ["resume", session] if session else ["resume", "--include-non-interactive"] if history else []
         args += ["-s", "read-only"] if mode == "read" else ["-s", "workspace-write"] if mode == "edit" else []
@@ -4900,7 +4892,7 @@ class Agent:
                     break
             now = time.time()
             if now - self.tools[1] > 30:
-                self.tools = ([t for t in ("claude", "codex", "opencode", "qoder", "cline", "pi", "deveco") if find_tool(t)] + ["shell"], now)
+                self.tools = ([t for t in ("claude", "codex", "opencode", "qoder", "cline", "pi") if find_tool(t)] + ["shell"], now)
             self.uploads.expire()               # uploads nothing has arrived for lose their temp files
             # what the conversation lookup works on: its own thread takes it from here
             self.scan_want = (dirs, list(self.terminals.values()))
@@ -5644,7 +5636,7 @@ class Agent:
         if terminal in self.terminals:
             return                              # already started; the operation is a repeat
         tool = str(op.get("tool") or "")
-        if tool not in ("claude", "codex", "opencode", "qoder", "cline", "pi", "deveco", "shell"):
+        if tool not in ("claude", "codex", "opencode", "qoder", "cline", "pi", "shell"):
             raise OpError("电脑没有这个工具")
         name = str(op.get("dir") or "")
         if name not in dirs:
