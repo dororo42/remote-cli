@@ -29,6 +29,23 @@ class EmbeddedPages(unittest.TestCase):
             self.assertEqual((assets / "web" / "notes.txt").read_text(encoding="utf-8"), "keep me")
             self.assertEqual((assets / "web" / "terminal" / "app.js").read_text(encoding="utf-8"), "x")
 
+    def test_the_manifest_serves_the_theme_assets_of_the_windows_build(self):
+        with tempfile.TemporaryDirectory() as folder:
+            web = Path(folder) / "web"
+            (web / "themes" / "assets").mkdir(parents=True)
+            (web / "themes" / "assets" / "village-day.webp").write_bytes(b"RIFF")
+            (web / "themes" / "assets" / "icon.svg").write_text("<svg/>", encoding="utf-8")
+            (web / "themes" / "site.webmanifest").write_text("{}", encoding="utf-8")
+            assets = Path(folder) / "assets"
+
+            count = page_assets.page_assets(web, assets)
+
+            self.assertEqual(count, 3)
+            manifest = (assets / "web-assets.properties").read_text(encoding="utf-8")
+            self.assertIn("themes/assets/village-day.webp=image/webp", manifest)
+            self.assertIn("themes/assets/icon.svg=image/svg+xml", manifest)
+            self.assertIn("themes/site.webmanifest=application/manifest+json", manifest)
+
     def test_a_name_the_resolver_cannot_serve_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             web = Path(folder) / "web"

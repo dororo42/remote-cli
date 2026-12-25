@@ -16,9 +16,12 @@ MIME = {
     ".js": "text/javascript",
     ".css": "text/css",
     ".png": "image/png",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
     ".woff2": "font/woff2",
     ".bcmap": "application/octet-stream",
     ".json": "application/json",
+    ".webmanifest": "application/manifest+json",
 }
 SAFE_NAME = re.compile(r"[a-zA-Z0-9_./-]+\Z")
 
