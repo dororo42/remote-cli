@@ -79,10 +79,11 @@ _session_re = {
     "gemini": _safe_session,
     "cursor": _safe_session,
     "pi": _safe_session,
+    "omp": _safe_session,
     "kiro": _safe_session,
     "copilot": _safe_session,
 }
-SESSION_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "kiro", "copilot")
+SESSION_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "omp", "kiro", "copilot")
 
 
 def session_id_ok(tool, session):
@@ -99,7 +100,7 @@ UPDATE_ACTION = "update"      # the program on the computer looks for a newer ve
 MAX_TERMINALS, MAX_HISTORY, OUTPUT_LIMIT, CLOSED_LIMIT = 16, 12, 2_000_000, 300_000
 LABELS = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity CLI", "gemini": "Gemini CLI",
           "opencode": "OpenCode", "cursor": "Cursor Agent", "qoder": "Qoder", "cline": "Cline",
-          "pi": "Pi", "kiro": "Kiro CLI", "copilot": "Copilot CLI", "shell": "PowerShell"}
+          "pi": "Pi", "omp": "OMP", "kiro": "Kiro CLI", "copilot": "Copilot CLI", "shell": "PowerShell"}
 OP_SECONDS = 120
 
 
@@ -107,7 +108,9 @@ def _name(value, limit=40):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit and not any(ord(c) < 32 for c in value)
 
 
-_stamp = re.compile(r"[0-9.]{1,48}")         # how the file of a conversation was when it was read, in the words of the computer
+# Linux also uses u<updated> for database records. A handover joins the participating files' stamps.
+_part_stamp = r"(?:[0-9.]{1,48}|u[0-9]{1,20})"
+_stamp = re.compile(_part_stamp + r"(?:," + _part_stamp + r"){0,31}(?:\.h[0-9]{1,10})?")
 
 def _words(text, most=8000, allow_empty=False):
     """What a person wrote, as it may be handed on: without carriage returns, within the length limit, and with no
@@ -193,7 +196,7 @@ def _team_cards(items):
     what each is, how it stands, whom it waits for, and whether one of them asks for a confirmation."""
     cards = []
     for c in items[:10] if isinstance(items, list) else []:
-        if not (isinstance(c, dict) and isinstance(c.get("id"), str) and _id.fullmatch(c["id"]) and c.get("mode") in ("review", "lead", "compare")
+        if not (isinstance(c, dict) and isinstance(c.get("id"), str) and _id.fullmatch(c["id"]) and c.get("mode") in ("review", "lead", "compare", "panel")
                 and c.get("state") in TEAM_STATES and type(c.get("updated")) is int and c["updated"] >= 0):
             continue
         tools = [t for t in c["tools"][:4] if t in TEAM_TOOLS] if isinstance(c.get("tools"), list) else []
@@ -201,7 +204,7 @@ def _team_cards(items):
         efforts_raw = c.get("efforts") if isinstance(c.get("efforts"), dict) else {}
         efforts = {tool: e.strip().lower() for tool, e in efforts_raw.items() if tool in tools and isinstance(e, str) and e.strip() and _effort.fullmatch(e.strip().lower())}
         card = {"id": c["id"], "dir": str(c.get("dir") or "")[:60], "goal": str(c.get("goal") or "")[:200], "mode": c["mode"], "state": c["state"],
-                "phase": c.get("phase") if c.get("phase") in ("discuss", "decision", "verify") else "", "note": str(c.get("note") or "")[:200], "updated": c["updated"],
+                "phase": c.get("phase") if c.get("phase") in ("discuss", "members", "decision", "verify", "inspect", "edit", "brief") else "", "note": str(c.get("note") or "")[:200], "updated": c["updated"],
                 "awaited": [a for a in c["awaited"][:8] if isinstance(a, str) and re.fullmatch(r"(?:discuss:)?(?:[a-z]{1,16}|member-[123])", a)] if isinstance(c.get("awaited"), list) else [],
                 "tools": tools, "models": {tool: m for tool, m in models.items() if tool in tools and isinstance(m, str) and _model.fullmatch(m)}}
         if efforts:
@@ -230,7 +233,7 @@ def _folders(items, limit):
         if isinstance(item, dict) and _name(item.get("name"), 60) and _name(item.get("path"), 260):
             out.append({"name": item["name"], "path": item["path"], "fixed": item.get("fixed") is True, "exists": item.get("exists") is not False,
                         "updated": item["updated"] if type(item.get("updated")) is int else 0, "live": item.get("live") is True,
-                        "tools": [t for t in str(item.get("tools", "")).split() if t in ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "kiro", "copilot")],
+                        "tools": [t for t in str(item.get("tools", "")).split() if t in ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "omp", "kiro", "copilot")],
                         # by what the folder is used on the computer, in the computer's words: a desktop app, an editor, a terminal
                         "kinds": [k[:20] for k in item.get("kinds", []) if isinstance(k, str) and k.strip()][:4] if isinstance(item.get("kinds"), list) else []})
     return out
@@ -301,6 +304,42 @@ def _resume(term, chunks):
     if any(then.get(key) for key in _ALTERNATE) and any(modes.get(key) for key in _ALTERNATE):
         return at, _preamble(then)
     return whole
+
+
+def _turns_from_boundary(data):
+    """A flush may group status, input and several replies under a single sequence."""
+    if '"user"' not in data:
+        return 0
+    turns = 0
+    for line in data.split("\n")[:-1]:  # the last line may continue in the next chunk
+        if turns and '"user"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            break
+        if not isinstance(event, dict):
+            break
+        if event.get("t") == "item" and event.get("kind") == "user":
+            turns += 1
+        elif not turns and event.get("t") != "state":
+            break  # never replay an orphaned tool update or decision from a previous turn
+    return turns
+
+
+def _recent_chat_start(chunks):
+    """Start at a whole user turn. A long tool call or split JSON line must stay intact."""
+    start, turns = 0, 0
+    for idx in range(len(chunks) - 1, max(0, len(chunks) - 76), -1):
+        if not chunks[idx - 1]["data"].endswith("\n"):
+            continue
+        count = _turns_from_boundary(chunks[idx]["data"])
+        if count:
+            start = idx
+            turns += count
+            if turns >= 10:
+                return start
+    return start if len(chunks) > 75 else 0
 
 
 def _trim(term):
@@ -512,9 +551,9 @@ WORK_ACTIONS = ("stats", "schedules", "schedule_set", "schedule_remove", "handof
 REACH = ("say", "answer", "stop")
 # What is done to a terminal that runs a conversation through its tool's structured mode (form "chat"; docs/PROTOCOL.md,
 # "Chats"): what is said, a stop, an answer to what it asks, ending it. It has no screen to type into or size.
-CHAT_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "cline", "kiro", "copilot", "pi")
+CHAT_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "cline", "kiro", "copilot", "pi", "omp")
 # Tools that can participate as collaboration members (chat-capable tools, plus Linux PTY tools when advertised via `<tool>-team`).
-TEAM_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "kiro", "copilot")
+TEAM_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "omp", "kiro", "copilot")
 # a tool beyond the first two runs as a conversation only where the computer says it can (ACP / Pi RPC)
 CHAT_FEATURES = {
     "agy": "chat-agy",
@@ -525,6 +564,7 @@ CHAT_FEATURES = {
     "kiro": "chat-kiro",
     "copilot": "chat-copilot",
     "pi": "chat-pi",
+    "omp": "chat-omp",
 }
 CHAT_ACTIONS = ("say", "stop", "answer", "close", "rename")
 CHAT_DECISIONS = re.compile(r"^(allow|always|deny|choice:[0-9]{1,2})$")
@@ -793,7 +833,7 @@ class Relay:
             return {"deleted": self.review_notes.delete([str(x) for x in ids[:200]])}
         raise RemoteError("不支持此批注操作")
 
-    def thread_history_window(self, terminal, anchor=None, limit=75, detach=False, strip_command_output=True):
+    def thread_history_window(self, terminal, anchor=None, limit=75, detach=False, strip_command_output=True, before_seq=None):
         """Bounded thread history window with optional detach gap paging and raw command body omission."""
         if not isinstance(terminal, str) or not _terminal.fullmatch(terminal):
             raise RemoteError("终端编号无效")
@@ -803,29 +843,37 @@ class Relay:
             term = state["threads"].get(terminal)
             if term is None:
                 raise RemoteError("没有这个终端")
-            raw_chunks = list(term.get("output") or [])
+            raw_chunks = term.get("output") or []
             total = len(raw_chunks)
-        if not raw_chunks:
-            return {"terminal": terminal, "items": [], "total": 0, "after": 0, "has_more": False, "gap": None}
-        if detach and anchor is not None:
-            idx = max(0, min(total - 1, int(anchor)))
-            half = cap // 2
-            start = max(0, idx - half)
-            end = min(total, start + cap)
+            after = raw_chunks[-1]["seq"] if total else 0
+            gap = None
+            if before_seq is not None:
+                if type(before_seq) is not int or before_seq < 1:
+                    raise RemoteError("历史记录序号无效")
+                # Ordinals shift as the retained log is trimmed. Sequence numbers do not.
+                lo, end = 0, total
+                while lo < end:
+                    mid = (lo + end) // 2
+                    if raw_chunks[mid]["seq"] < before_seq:
+                        lo = mid + 1
+                    else:
+                        end = mid
+                start = max(0, end - cap)
+            elif detach and anchor is not None:
+                idx = max(0, min(total - 1, int(anchor)))
+                start = max(0, idx - cap // 2)
+                end = min(total, start + cap)
+                if end < total:
+                    gap = {"kind": "gap", "id": f"gap:{end}:{total}", "afterOrdinal": end, "beforeOrdinal": total, "omittedCount": total - end}
+            else:
+                start, end = max(0, total - cap), total
             window = raw_chunks[start:end]
-            gap = None
-            if end < total:
-                gap = {"kind": "gap", "id": f"gap:{end}:{total}", "afterOrdinal": end, "beforeOrdinal": total, "omittedCount": total - end}
-            has_more = start > 0
-        else:
-            start = max(0, total - cap)
-            window = raw_chunks[start:total]
-            gap = None
-            has_more = start > 0
+        has_more = start > 0
         items = []
         used_bytes = 0
         max_bytes = 1024 * 1024
-        for chunk in window:
+        # Under the byte cap keep the chunks adjacent to the caller's cursor.
+        for chunk in reversed(window) if before_seq is not None else window:
             data = chunk.get("data", "")
             if strip_command_output and data:
                 data = self._strip_heavy_chat_output(data)
@@ -835,7 +883,9 @@ class Relay:
                 has_more = True
                 break
             items.append(piece)
-        return {"terminal": terminal, "items": items, "total": total, "after": raw_chunks[-1].get("seq", 0), "has_more": has_more, "gap": gap}
+        if before_seq is not None:
+            items.reverse()
+        return {"terminal": terminal, "items": items, "total": total, "after": after, "has_more": has_more, "gap": gap}
 
     @staticmethod
     def _strip_heavy_chat_output(raw_jsonl):
@@ -1060,7 +1110,7 @@ class Relay:
         if restart:
             allowed.add("restart")
         if tune:
-            allowed.update(("model", "effort"))
+            allowed.update(("model", "effort", "mode"))
         valid_tools = SESSION_TOOLS if restart else (CHAT_TOOLS if tune else ("claude", "codex"))
         if set(payload) - allowed or tool not in valid_tools:
             raise RemoteError("重启对话的选项无效" if restart else "切换视图的选项无效")
@@ -1075,11 +1125,12 @@ class Relay:
             if source.get("team"):
                 raise RemoteError("协作任务中的对话请在协作页重启成员")
             return source
-        if tune and (not chat or source.get("form") != "chat" or source.get("phase") in ("busy", "confirm", "starting")):
+        if tune and (not chat or source.get("form") != "chat" or source.get("phase") in ("busy", "confirm", "starting")
+                     or source.get("status") in ("busy", "confirm", "starting")):
             raise RemoteError("请等对话空闲后再切换模型")
         if not tune and (source.get("form") == "chat") == chat:
             raise RemoteError("这段对话已经是这种视图")
-        if not source.get("session"):
+        if not tune and not source.get("session"):
             raise RemoteError(f"{LABELS[tool]} 还没有给这段对话编号，发一条消息后再切换")
         if source.get("team"):
             raise RemoteError("协作任务中的对话不能切换视图")
@@ -1187,14 +1238,14 @@ class Relay:
     def _wake_ops(self):
         self._ops_changed.notify_all()
 
-    def stream(self, terminal, after=0, seconds=55, beat=15):
+    def stream(self, terminal, after=0, seconds=55, beat=15, recent_turns=False):
         """Yields a terminal's output as it arrives, for about `seconds`; the reader then asks again from where it is.
         A line without output goes out when the terminal's state changes, and every `beat` seconds so that the reader
         and anything between it and the relay can tell the response is alive."""
         deadline = time.monotonic() + seconds
         sent, last = None, time.monotonic()
         while True:
-            result = self._overview(terminal, after, time.time())
+            result = self._overview(terminal, after, time.time(), recent_turns)
             tick = result.pop("tick")
             mark = (result["terminal"], result["device"]["online"], result["device"]["enabled"])
             now = time.monotonic()
@@ -1207,7 +1258,7 @@ class Relay:
                 return
             self._wait(tick, min(deadline - now, beat - (now - last)) + 0.01)
 
-    def _overview(self, terminal, after, now):
+    def _overview(self, terminal, after, now, recent_turns=False):
         with self._lock:
             self._expire(now)
             state = self._state()
@@ -1228,7 +1279,10 @@ class Relay:
             start, lead = len(chunks), ""
             if chunks and (reset or after == 0):
                 # A reader that has nothing: it may be given the last of the output only, and is told so.
-                start, lead = _resume(term, chunks)
+                if recent_turns and term.get("form") == "chat" and term.get("phase") != "confirm":
+                    start = _recent_chat_start(chunks)
+                else:
+                    start, lead = _resume(term, chunks)
                 reset = reset or start > 0
             else:
                 # A reader is nearly always at the end: the new pieces are found from there, not by going through all of them.
@@ -1245,7 +1299,8 @@ class Relay:
                 out[0]["data"] = lead + out[0]["data"]
             # A terminal's page needs to know only whether the computer is there; the lists of folders stay with the list.
             return {"device": {"online": now - self._device["seen"] < 15, "enabled": self._device["enabled"], "shell": self._device.get("shell", "")}, "terminal": self._public(term), "chunks": out, "reset": reset,
-                    "after": out[-1]["seq"] if out else term.get("seq", 0), "tick": self._tick[0]}
+                    "after": out[-1]["seq"] if out else term.get("seq", 0), "tick": self._tick[0],
+                    **({"first_seq": chunks[0]["seq"]} if recent_turns and chunks else {})}
 
     def command(self, payload, now=None):
         now = time.time() if now is None else now
@@ -1410,7 +1465,7 @@ class Relay:
                     called = " ".join(_words(payload["text"]).split())[:40]
                 given = source or payload
                 if source and "model" in payload:
-                    given = dict(source, model=payload["model"], effort=payload.get("effort", ""))
+                    given = dict(source, model=payload["model"], effort=payload.get("effort", ""), mode=payload.get("mode") or source.get("mode"))
                 term = {"id": terminal, "tool": tool, "dir": folder, "folder": where,
                         # one outside every project is called what its conversation is: the computer lists that conversation only while it is open
                         "title": (called[:60] if (apart or chat or source) and called else self._device.get("shell") or LABELS[tool] if tool == "shell" else LABELS[tool]) + (" · 副本" if fork else ""), "session": "" if fork else session, "status": "",
@@ -2042,7 +2097,7 @@ class Relay:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not _id.fullmatch(item["id"]):
                     raise RemoteError("协作任务无效")
                 mode, goal, tools, rounds, folder = item.get("mode"), item.get("goal"), item.get("tools"), item.get("rounds", 3), item.get("dir")
-                if mode not in ("review", "lead", "compare"):
+                if mode not in ("review", "lead", "compare", "panel"):
                     raise RemoteError("协作方式无效")
                 if not isinstance(folder, str) or folder not in self._device["workspaces"]:
                     raise RemoteError("电脑没有报告这个项目")
@@ -2067,6 +2122,13 @@ class Relay:
                     raise RemoteError("这台电脑不能让这个工具参与协作")
                 if mode == "review" and len(tools) != 2:
                     raise RemoteError("写审需要一个写的 AI 和一个审查的 AI")
+                if mode == "panel":
+                    if "teams-panel" not in features:
+                        raise RemoteError("当前电脑端不支持会审")
+                    if not 3 <= len(tools) <= 4 or len(set(tools[1:])) != len(tools) - 1:
+                        raise RemoteError("会审需要一位主笔和 2 至 3 个不同的审查工具")
+                    if item.get("discuss", False) is not False:
+                        raise RemoteError("会审不另设讨论")
                 if mode == "lead" and roster is None and (not 2 <= len(tools) <= 4 or len(set(tools)) != len(tools)):
                     raise RemoteError("领队需要一个领队和 1 至 3 个不同的成员")
                 if mode == "compare" and (not 2 <= len(tools) <= 3 or len(set(tools)) != len(tools)):
@@ -2108,8 +2170,8 @@ class Relay:
                     raise RemoteError("前期背景不能超过 6000 字")
                 if (from_terminal or context.strip()) and "teams-promote" not in features:
                     raise RemoteError("这台电脑的电脑端版本较旧，不支持将对话转为协作，请更新电脑端")
-                if from_terminal and mode not in ("lead", "review"):
-                    raise RemoteError("对话转为协作只支持分工协作或写审")
+                if from_terminal and mode == "compare":
+                    raise RemoteError("对话转为协作不支持比稿")
                 if from_terminal and discuss:
                     raise RemoteError("对话转为协作不支持先议后写")
                 question["item"] = {"id": item["id"], "mode": mode, "dir": folder, "goal": goal.strip(), "tools": tools, "rounds": rounds}
@@ -2128,6 +2190,9 @@ class Relay:
                     question["item"]["from_terminal"] = from_terminal
                 if context.strip():
                     question["item"]["context"] = context.strip()
+            elif action == "team_models":
+                if payload.get("refresh") is True:
+                    question["refresh"] = True
             elif action in ("team_stop", "team_resume", "team_remove"):
                 if not isinstance(payload.get("team"), str) or not _id.fullmatch(payload["team"]):
                     raise RemoteError("协作任务无效")
@@ -2288,9 +2353,10 @@ class Relay:
                     self._device["environment_id"] = env_id
                     self._save_environment_id(env_id)
             self._device.update(seen=now, instance=instance, enabled=info.get("enabled") is True,
+                           at_desk=info.get("at_desk") is True,
                            version=str(info.get("version") or "")[:20], newer=str(info.get("newer") or "")[:20], shell=_shell(info.get("shell")),
                            max_mode=info.get("max_mode") if info.get("max_mode") in ("full", "edit", "read") else "",
-                           features=[x for x in info.get("features", []) if x in ("codex-fork", "codex-takeover", "terminal-exit", "files", "file-upload", "attachments", "file-attachments", "update", "peek", "organize", "settings", "routes", "git", "worktree", "reach", "marks", "delete", "projects", "end", "outbox", "work", "chains", "brief", "schedule-days", "codex-desktop-control", "agy-desktop-control", "chat", "chat-params", "osc-7501", "teams", "teams-v2", "teams-models", "teams-grouped", "teams-roster", "teams-effort", "teams-flex-rounds", "teams-promote", "chat-model", "handover", "reopen", "file-find", "tasks") + tuple(CHAT_FEATURES.values()) + tuple(tool + "-desktop-open" for tool in DESKTOP_TOOLS) + tuple(tool + "-team" for tool in TEAM_TOOLS)],
+                           features=[x for x in info.get("features", []) if x in ("codex-fork", "codex-takeover", "terminal-exit", "files", "file-upload", "attachments", "file-attachments", "update", "peek", "organize", "settings", "routes", "git", "worktree", "reach", "marks", "delete", "projects", "end", "outbox", "work", "chains", "brief", "schedule-days", "codex-desktop-control", "agy-desktop-control", "chat", "chat-params", "osc-7501", "teams", "teams-v2", "teams-models", "teams-grouped", "teams-roster", "teams-effort", "teams-flex-rounds", "teams-panel", "teams-promote", "chat-model", "handover", "reopen", "file-find", "tasks") + tuple(CHAT_FEATURES.values()) + tuple(tool + "-desktop-open" for tool in DESKTOP_TOOLS) + tuple(tool + "-team" for tool in TEAM_TOOLS)],
                            tools=[x for x in info.get("tools", []) if isinstance(x, str) and x in LABELS],
                            agy_external=[x for x in info["agy_external"][:16] if type(x) is int and 0 < x < 8640000000000000]
                            if info.get("enabled") is True and isinstance(info.get("agy_external"), list) else [],
@@ -2317,8 +2383,9 @@ class Relay:
                     continue
                 op = self._pending.get(ack.get("id"))
                 if op and op["state"] == "queued":
-                    if op["payload"]["action"] in ANSWERED:
-                        op["result"] = ack.get("result") if isinstance(ack.get("result"), dict) else {}
+                    answer = ack.get("result")
+                    if op["payload"]["action"] in ANSWERED or (op["payload"]["action"] == "start" and isinstance(answer, dict)):
+                        op["result"] = answer if isinstance(answer, dict) else {}
                     answered = True        # wake any held HTTP or WS RPC waiter as soon as the ack lands
                     op.update(state="error" if ack.get("error") else "done", error=str(ack.get("error", ""))[:300])
                     self._pending.queued.pop(op["id"], None)
@@ -2336,6 +2403,10 @@ class Relay:
                         term.update(state="closed", error=op["error"])
                         _trim(term)
                         dirty = True
+                    elif term and op["payload"]["action"] == "start" and "reopen" in op["payload"] and op.get("result", {}).get("replaced_empty") is True:
+                        state["threads"].pop(op["payload"]["reopen"], None)
+                        term["session"] = ""
+                        dirty = list_dirty = True
                     elif term and op["payload"]["action"] == "start" and not op["error"] and "from" in op["payload"]:
                         from_tool, from_id = op["payload"].get("from_tool"), str(op["payload"].get("from") or "").lower()
                         for old_id in [tid for tid, old in state["threads"].items()
@@ -2390,7 +2461,7 @@ class Relay:
                     if outcome != term.get("outcome", ""):
                         term["outcome"] = outcome
                         list_dirty = True
-                    working_mode = item.get("working_mode") if item.get("working_mode") in ("", "monitoring") and status == "busy" else ""
+                    working_mode = item.get("working_mode") if item.get("working_mode") in ("", "monitoring", "compacting") and status == "busy" else ""
                     if working_mode != term.get("working_mode", ""):
                         term["working_mode"] = working_mode
                         list_dirty = True
@@ -2422,12 +2493,23 @@ class Relay:
                     if term.get("form") == "chat":
                         # what it said last and what it asks, in the computer's words
                         said, asking = str(item.get("said") or "")[:200], str(item.get("ask") or "")[:2000]
-                        if asking != term.get("asking"):
+                        approval = item.get("approval")
+                        if (term["state"] == "running" and item.get("status") == "confirm" and isinstance(approval, dict)
+                                and isinstance(approval.get("id"), str) and _ask.fullmatch(approval["id"])
+                                and approval.get("text") == asking and 0 < len(asking) <= 160):
+                            approval = {"id": approval["id"], "text": asking}
+                        else:
+                            approval = None
+                        if asking != term.get("asking") or approval != term.get("approval"):
                             wrote = True
                             list_dirty = True
                         elif said != term.get("said"):
                             wrote = True
                         term["said"], term["asking"] = said, asking
+                        if approval:
+                            term["approval"] = approval
+                        else:
+                            term.pop("approval", None)
                     exit_code = item.get("exit_code")
                     if term["state"] == "closed" and type(exit_code) is int and term.get("exit_code") != exit_code:
                         term["exit_code"] = exit_code

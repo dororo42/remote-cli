@@ -37,6 +37,7 @@ export interface QuotaEntry {
 export interface TeamCardEntry {
   id: string;
   mode: string;
+  phase?: string;
   goal: string;
   dir: string;
   state: string;
@@ -108,7 +109,7 @@ export interface TerminalEntry {
   state: 'starting' | 'running' | 'closed' | string;
   phase?: 'starting' | 'busy' | 'confirm' | 'idle' | 'ended' | 'failed' | string;
   status?: string;
-  working_mode?: 'monitoring' | '' | string;
+  working_mode?: 'monitoring' | 'compacting' | '' | string;
   outcome?: 'done' | 'stopped' | 'failed' | '' | string;
   stale?: boolean;
   form?: 'chat' | '' | string;
@@ -218,6 +219,7 @@ export interface TaskCard {
   said?: string;
   error?: string;
   question?: string;
+  note?: string;
   worktree?: string;
 }
 
@@ -287,6 +289,8 @@ export interface ToolModelOption {
   name?: string;
   label?: string;
   efforts?: string[];
+  defaultEffort?: string;
+  isDefault?: boolean;
 }
 
 export interface FileEntry {
@@ -329,6 +333,7 @@ export const TOOL_CATALOG: Record<string, ToolMeta> = {
   qoder: { id: 'qoder', label: 'Qoder', short: 'Qoder', mono: 'QD', color: '#2445c8', lightBg: '#eef1ff', lightFg: '#2445c8', darkBg: '#1b2548', darkFg: '#9dbbf7', supportsChat: false },
   cline: { id: 'cline', label: 'Cline', short: 'Cline', mono: 'CL', color: '#7c3aed', lightBg: '#f3e8ff', lightFg: '#7c3aed', darkBg: '#2d1b4e', darkFg: '#d8b4fe', supportsChat: false },
   pi: { id: 'pi', label: 'Pi', short: 'Pi', mono: 'PI', color: '#9a5b00', lightBg: '#fef3c7', lightFg: '#9a5b00', darkBg: '#3b2a10', darkFg: '#fcd34d', supportsChat: false },
+  omp: { id: 'omp', label: 'OMP', short: 'OMP', mono: 'OM', color: '#9a5b00', lightBg: '#fef3c7', lightFg: '#9a5b00', darkBg: '#3b2a10', darkFg: '#fcd34d', supportsChat: true },
   kiro: { id: 'kiro', label: 'Kiro CLI', short: 'Kiro', mono: 'KR', color: '#9333ea', lightBg: '#f5e8ff', lightFg: '#9333ea', darkBg: '#321c47', darkFg: '#e0b3ff', supportsChat: false },
   copilot: { id: 'copilot', label: 'Copilot CLI', short: 'Copilot', mono: 'CP', color: '#0b7a96', lightBg: '#e5f5f9', lightFg: '#0b7a96', darkBg: '#15303a', darkFg: '#8cd8eb', supportsChat: false },
   shell: { id: 'shell', label: 'PowerShell 终端', short: 'Shell', mono: 'SH', color: '#5b6270', lightBg: '#eef0f5', lightFg: '#3f4756', darkBg: '#2a2f3d', darkFg: '#c5ccd9', supportsChat: false },

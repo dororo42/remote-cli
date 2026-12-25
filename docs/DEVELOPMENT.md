@@ -1,6 +1,18 @@
 # 组成、构建和测试
 
+## 总控台与长对话
+
+总控台的 `runtime/threads.ts` 按快照整理会话，首次搜索时建立索引。`SearchResults.tsx` 只渲染可见结果和相邻行，`PagedGrid.tsx` 负责卡片分页。`useModal.ts` 管理对话框焦点，`useAutomations.ts` 分别处理任务列表的加载、重试和断线恢复。
+
+`useConversation.ts` 通过 `rpcTransport.ts` 接收实时消息，向前翻页时按序号衔接历史和实时记录。`VirtualTimeline.tsx` 在插入旧记录时保留阅读位置。手机经典对话页的 `web/chat/find.js` 查找已加载的消息和工具输出，Android 工作台由 `AggregateSessions.BoardIndex` 处理跨字段搜索和排序。
+
+修改总控台后，运行 `npm --prefix web-app run typecheck` 和 `npm --prefix web-app run build`，同步提交 `web/console/` 的入口和构建文件。用 `python tests/console_scale_check.py <chrome.exe> <输出目录>` 检查大列表、键盘导航、窄屏工具栏与工作台布局，用 `python tests/console_history_check.py <chrome.exe>` 检查实时连接下的历史翻页、滚动位置、并发消息和待确认操作。`tests/console_ui_check.py` 配合 Windows 测试程序验证工作台快捷入口、待处理筛选和输入框命令与文件引用。`tests/chat_ui_check.py` 检查手机经典对话页的提问定位、模型名称和输入区宽度。
+
+## 内嵌页面与终端
+
 锦鲤池塘主题位于 `web/themes/`，仅在选择该主题时加载；上游来源、生命周期和性能限制见该目录的 README。运行 `python tests/pond_ui_check.py <chrome.exe> <输出目录>` 检查终端、对话和设置的主题行为与布局。
+
+复制统一经过 `web/ui/copy.js` 的 `RemoteCopy(text)`，返回是否成功；新页面引入这个文件，不直接调用 `navigator.clipboard`。终端的选中、按键和按住选字在 `web/terminal/terminal-copy.js`。总控台只在失去焦点的控件消失或停用时把焦点还给输入框：点按消息就抢回焦点会清掉选中的文字。
 
 终端交互采用与探针项目实时面板相同的原则：交互时推迟装饰计算，同一帧合并重复状态检查，已建立的增量传输继续复用。`follow()` 合并滚动和输出完成触发的重复检查；终端完成绘制时取消待执行检查，立即更新状态，再复制滚动图层，保证提示行与画面一致。终端输出与输入不做丢弃、缓存替代或按最新值覆盖。性能测量与浏览器触控回归入口为 `python tests/pond_performance_check.py <chrome.exe> <输出目录>`。
 
@@ -36,7 +48,7 @@ Android 复用 WebView，但每次打开或重试页面都建立新的 `Connecti
 
 | 目录 | 内容 |
 | --- | --- |
-| `agent-windows/` | 电脑端：`RemoteCliApp.cs`（窗口、托盘、连接方式）、`RemoteCliAgent.cs`（终端与对话扫描）、`ProcessText.cs`（代理对与 UTF-8 字节安全截断、头尾折叠、ANSI/进度条归一化、混排编码逐行解码、只读 Git 加固与进程树清理）、`WorkspaceSnapshot.cs`（带耗时熔断的 `<=1.5 KB` 只读工作区快照，供协作与只读请教首轮注入）、`Tools.cs`（各 AI 工具的统一适配：启动参数、记录文件、占用与接管、删除、结构化对话驱动、闲置唤醒；每个工具一个类，加工具时在这里加一个类）、`SessionLocks.cs`（Windows 锁文件探测、Restart Manager 进程归属核验与双检接管，供 Codex 和 Antigravity 共用）、`Transcripts.cs`（Claude Code、Codex、Antigravity 已保存记录的解析、标题提取与完成轮次识别）、`Chats.cs` / `AcpChat.cs`（`Chat`、`JsonRpcChat` 及各工具结构化对话驱动）、`Relays.cs`（公共中转清单和保存的中转）、`Remote.cs`（手机可以向电脑端程序本身提出的要求：读取和更改几项设置、切换连接线路）、`Controls.cs`（外观和控件）、`QrCode.cs`、`Setup.cs`（安装程序）。C#，用 Windows 自带的编译器构建 |
+| `agent-windows/` | 电脑端：`RemoteCliApp.cs`（窗口、托盘、连接方式）、`RemoteCliAgent.cs`（终端与对话扫描）、`ProcessText.cs`（代理对与 UTF-8 字节安全截断、头尾折叠、ANSI/进度条归一化、混排编码逐行解码、只读 Git 加固与进程树清理）、`WorkspaceSnapshot.cs`（带耗时熔断的 `<=1.5 KB` 只读工作区快照，供协作与只读请教首轮注入）、`Tools.cs`（各 AI 工具的统一适配：启动参数、记录文件、占用与接管、删除、结构化对话驱动、闲置唤醒；每个工具一个类，加工具时在这里加一个类；OMP 通过 `omp acp` 接入）、`SessionLocks.cs`（Windows 锁文件探测、Restart Manager 进程归属核验与双检接管，供 Codex 和 Antigravity 共用）、`Transcripts.cs`（Claude Code、Codex、Antigravity 已保存记录的解析、标题提取与完成轮次识别）、`Chats.cs` / `AcpChat.cs`（`Chat`、`JsonRpcChat` 及各工具结构化对话驱动）、`Relays.cs`（公共中转清单和保存的中转）、`Remote.cs`（手机可以向电脑端程序本身提出的要求：读取和更改几项设置、切换连接线路）、`Controls.cs`（外观和控件）、`QrCode.cs`、`Setup.cs`（安装程序）。C#，用 Windows 自带的编译器构建 |
 | `agent-linux/` | Linux 电脑端：`agent.py`（终端、对话扫描、查看文件），一个文件，只用 Python 标准库；`install.sh` 一条命令装好中转和电脑端；`remote-cli-agent.service` 是 systemd 用户服务 |
 | `relay/` | 中转：`server.py`（登录、HTTP，以及公共中转里每台电脑各自的空间）、`relay.py`（终端状态与输出的转发：一台电脑一个 `Relay` 对象）。只用 Python 标准库；`install.sh` 把它装成服务器上的系统服务 |
 | `android/` | 安卓 App：`MainActivity`（各界面之间的跳转、扫码回调、语音识别）、`Tabs`（底部四个栏目，与电脑页面的底栏同样的图标和尺寸）、`Workbench`（“任务”和“项目”两页）、`AppPages`（“协作”和“我的”两页）、`Kit`（配色和界面部件）、`AggregateSessions`（任务分组与排序，不依赖 Android，可单独检查） |
@@ -48,7 +60,9 @@ Android 复用 WebView，但每次打开或重试页面都建立新的 `Connecti
 
 ## 自己构建
 
-应用图标由 `tools/build_icons.py` 生成。装有 Pillow 的开发环境可运行 `python tools/build_icons.py --preview .build/icon-preview` 更新 Android、Windows 和内嵌页面资源，并查看手机启动器裁切和 Windows 小尺寸预览。协作、图标和连接方式的[回归检查入口](../.agents/skills/remote-ai-checks/SKILL.md)按改动范围列出。
+应用图标由 `tools/build_icons.py` 的 32 像素原图和 16 像素简化图生成。装有 Pillow 的开发环境可运行 `python tools/build_icons.py --preview .build/icon-preview` 更新 Android、iOS、Windows 和内嵌页面资源，并查看手机启动器裁切和 Windows 小尺寸预览。运行 `python tests/icon_assets_check.py` 检查各端图标和 Android 裁切安全区。协作、图标和连接方式的[回归检查入口](../.agents/skills/remote-ai-checks/SKILL.md)按改动范围列出。
+
+「像素山谷」在首次启动时启用一次。各端分别记录迁移状态，嵌入 App 的页面优先读取原生偏好。运行 `python tests/windows_theme_check.py agent-windows/bin` 检查 Windows 升级和重启后的实际配色，`tests/console_scale_check.py` 检查总控台的旧主题迁移和后续选择。
 
 ```powershell
 # 电脑端（两个 exe），只需要 Windows 自带的 .NET Framework 4.x
@@ -78,6 +92,7 @@ node tests\bridge_check.js                                # 传输选择、连�
 node tests\terminal_scroll_check.js                       # 拖动、惯性、起滑不跳动、画面跟随手指（两侧都有内容、网络停顿时的跟随、滑到列表尽头不漂移）、固定行的识别、只在终端重画时复制画面、滑动图层中途丢失时退回按行滚动、Codex 普通/全屏模式、Claude Code 的滚轮配速、鼠标编码、回到最新和程序自己的回到末尾提示的识别、提示所在行由上面的内容补上
 python tests\fullscreen_check.py <chrome.exe>             # 占满屏幕的程序：触摸拖动逐行滚动；滑动时屏幕截图与静止时的终端画面逐像素比对（每一行都在应在的位置，没有遮挡），移动图层时不重画；手机给不出滑动图层、图层中途丢失或复制画面过慢时退回按行滚动；手指点“回到最新”回到末尾，程序自己在画面上给出回到末尾的提示时（Claude Code 的 Jump to bottom）上面的内容下移一行盖住它，不留空行，没有滑动图层时才只盖住这一行，按钮按程序的方式回去；长时间运行后重新打开只读最近的输出且画面完整。真实的中转和电脑端，Codex 用替身程序；屏幕密度按手机取 2.625（`RCLI_TEST_DENSITY` 可改）；读截图需要 Pillow
 python tests\phone_line_check.py [chrome.exe [输出文件夹]]  # 手机切换隧道、局域网和中转；验证到达确认、超时回退及旧进程退出。局域网使用系统分配的回环端口，隧道由测试程序模拟。带浏览器时还验证页面点按。先运行 tools\package_windows.py
+python tests\copy_ui_check.py <chrome.exe> <输出文件夹>    # 复制：总控台的消息、代码、命令和输出，经 App、浏览器接口和普通 http 三种途径；引用；终端的选中、Ctrl+C、使用鼠标的程序、按住选字和 OSC 52
 node tests\session_state_check.js                         # 运行中的会话与保留的写入锁分开显示
 python tests\android_aggregate_check.py --jdk <JDK 目录>  # 工作台的分组、排序、状态和刷新判定；按“等你确认、正在运行、已打开、置顶记录、最近”分段、搜索、按工具和运行位置筛选、未加入项目的对话
 python tests\workbench_ui_check.py                         # 工作台默认折叠、最近两条和标题可读性

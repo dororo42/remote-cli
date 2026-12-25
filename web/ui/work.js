@@ -10,8 +10,8 @@
 (() => {
   'use strict';
   const { ui } = window.RemoteSheet, { el } = ui;
-  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi', qoder: 'Qoder', shell: '终端' };
-  const NEW_TOOLS = ['claude', 'codex', 'agy', 'gemini', 'opencode', 'cursor', 'cline', 'kiro', 'copilot', 'pi'];
+  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi', omp: 'OMP', qoder: 'Qoder', shell: '终端' };
+  const NEW_TOOLS = ['claude', 'codex', 'agy', 'gemini', 'opencode', 'cursor', 'cline', 'kiro', 'copilot', 'pi', 'omp'];
   // a tool's mark and colour in the sheet: its own where it has one
   const mark = tool => ['claude', 'codex', 'agy'].includes(tool) ? tool : 'chat';
   const tint = tool => ['claude', 'agy'].includes(tool) ? tool : 'codex';
@@ -407,10 +407,10 @@
         autoRoster: true,
         goal: genericTitle ? '' : cleanTitle,
         rules: savedRules(),
-        rounds: 0,
-        lastFixedRounds: 3,
+        rounds: 3,
         members: [],
         reviewer: '',
+        reviewers: null,
         loaded: false
       };
       return {
@@ -434,7 +434,7 @@
           p.body.append(ui.who({
             icon: mark(from.tool), tint: tint(from.tool),
             title: from.title || TOOLS[from.tool] || '对话',
-            line: (state.mode === 'review' ? '当前对话将担任写手 · ' : '当前对话将担任领队 · ') + (TOOLS[from.tool] || from.tool) + (from.dir ? ' · ' + from.dir : '')
+            line: (state.mode === 'panel' ? '当前对话将担任主笔 · ' : state.mode === 'review' ? '当前对话将担任写手 · ' : '当前对话将担任领队 · ') + (TOOLS[from.tool] || from.tool) + (from.dir ? ' · ' + from.dir : '')
           }));
           if (why) { p.body.append(ui.summary(why, 'bad', 'spark')); return; }
           if (!work.has('teams-promote')) { p.body.append(ui.summary('电脑端或中转版本较旧，不支持将对话转为协作，请更新后再试', 'bad', 'spark')); return; }
@@ -449,17 +449,16 @@
             const second = tools.find(t => t !== from.tool && t !== first) || '';
             state.members = second ? [first, second] : [first];
           }
-          const flexAllowed = state.mode === 'lead' && work.has('teams-flex-rounds');
-          if (!flexAllowed && state.rounds === 0) state.rounds = state.lastFixedRounds || 3;
 
           const modeChoices = tools.length >= 2 ? [['lead', '分工协作'], ['review', '写审']] : [['lead', '分工协作']];
+          if (tools.length >= 2 && work.has('teams-panel')) modeChoices.push(['panel', '会审']);
           if (!modeChoices.some(([k]) => k === state.mode)) state.mode = 'lead';
           const modeHint = state.mode === 'lead'
-            ? '当前对话担任领队，保留已有上下文；新成员会自动收到前期背景和并行分工说明'
+            ? '当前对话担任领队，保留已有上下文，把工作派给合适的 AI 并负责收尾'
+            : state.mode === 'panel' ? '各自按相同要求只读审查，意见收齐后回到当前对话。主笔按授权修改，改后自动复审。'
             : '当前对话担任写手继续完成，另一个 AI 只读审查并给出修改意见';
           p.body.append(ui.section('方式', ui.seg(modeChoices, state.mode, value => {
             state.mode = value;
-            if (value !== 'lead' && state.rounds === 0) state.rounds = state.lastFixedRounds || 3;
             p.refresh();
           }, { label: '方式', full: true }), modeHint));
 
@@ -467,10 +466,10 @@
           p.body.append(ui.section('目标', goal));
 
           if (state.mode === 'lead') {
-            p.body.append(ui.section('组队方式', ui.seg([['auto', '自动组队'], ['manual', '手动选成员']], state.autoRoster ? 'auto' : 'manual', value => {
+            p.body.append(ui.section('组队方式', ui.seg([['auto', '自动组队'], ['manual', '指定成员']], state.autoRoster ? 'auto' : 'manual', value => {
               state.autoRoster = value === 'auto';
               p.refresh();
-            }, { label: '组队方式', full: true }), state.autoRoster ? '领队按任务和额度按需创建 1–3 个执行成员' : '提前指定 1–3 个执行成员（默认按设置中的模型与思考深度）'));
+            }, { label: '组队方式', full: true })));
             if (!state.autoRoster) {
               const memberRows = state.members.map((tool, idx) => { const left = remaining(tool); return ui.row({
                 icon: mark(tool), tint: tint(tool),
@@ -501,14 +500,12 @@
               p.body.append(ui.section('执行成员', memberNodes, '点成员行可切换工具；同账号共用额度'));
             }
           } else {
-            p.body.append(ui.section('审查', ui.chips(named, { chosen: state.reviewer, label: '审查的 AI' }, value => { state.reviewer = value; }), '审查的 AI 以只读方式运行'));
+            if (state.mode === 'panel') {
+              if (!state.reviewers) state.reviewers = tools.filter(t => t !== from.tool).concat(from.tool).slice(0, 2);
+              p.body.append(ui.section('独立审查', ui.chips(named, { chosen: state.reviewers, multi: true, label: '会审成员' }, value => { state.reviewers = value; }), '选 2 至 3 个工具。与主笔用同一工具时，另开只读对话。'));
+            } else p.body.append(ui.section('审查', ui.chips(named, { chosen: state.reviewer, label: '审查的 AI' }, value => { state.reviewer = value; }), '审查的 AI 以只读方式运行'));
+            p.body.append(ui.section('最多几轮', ui.seg(ROUNDS.map(n => [n, n + ' 轮']), state.rounds, value => { state.rounds = value; }, { label: '轮数', full: true })));
           }
-
-          const roundChoices = (flexAllowed ? [[0, '自由轮数']] : []).concat(ROUNDS.map(n => [n, n + ' 轮']));
-          p.body.append(ui.section('最多几轮', ui.seg(roundChoices, state.rounds, value => {
-            state.rounds = value;
-            if (value > 0) state.lastFixedRounds = value;
-          }, { label: '轮数', full: !flexAllowed }), state.rounds === 0 ? '由领队按进展与验收结果决定何时结束（最多 20 轮）' : '达到轮数上限仍未通过验收时会暂停，点「继续」可追加轮次'));
 
           const rules = ui.area({ id: 'promote-rules', value: state.rules, placeholder: '选填：分工偏好或额外约束（自动记住）', max: 1000, rows: 2, label: '分工偏好' }, value => { state.rules = value; });
           p.body.append(ui.section('分工偏好（选填）', rules));
@@ -521,7 +518,6 @@
             const savedPrefs = defaults ? defaults.readPrefs() : { models: {}, efforts: {} };
             const defaultModel = tool => work.has('teams-models') && savedPrefs.models && savedPrefs.models[tool] ? savedPrefs.models[tool] : '';
             const defaultEffort = tool => work.has('teams-effort') && savedPrefs.efforts && savedPrefs.efforts[tool] ? savedPrefs.efforts[tool] : '';
-            const submitRounds = state.mode === 'lead' && flexAllowed && state.rounds === 0 ? 0 : (state.rounds || state.lastFixedRounds || 3);
             let item;
             if (state.mode === 'lead') {
               const roster = [{ role: 'leader', tool: from.tool, model: '' }];
@@ -533,13 +529,18 @@
                   roster.push(entry);
                 });
               }
-              item = { id: state.id, mode: 'lead', dir: from.dir, goal: text, tools: roster.map(r => r.tool), roster, rounds: submitRounds, from_terminal: from.terminal };
+              item = { id: state.id, mode: 'lead', dir: from.dir, goal: text, tools: roster.map(r => r.tool), roster, from_terminal: from.terminal };
               if (state.autoRoster) item.auto_roster = true;
             } else {
-              item = { id: state.id, mode: 'review', dir: from.dir, goal: text, tools: [from.tool, state.reviewer], rounds: submitRounds, from_terminal: from.terminal };
-              const rm = defaultModel(state.reviewer), re = defaultEffort(state.reviewer);
-              if (rm) item.models = { [state.reviewer]: rm };
-              if (re) item.efforts = { [state.reviewer]: re };
+              const reviewers = state.mode === 'panel' ? state.reviewers : [state.reviewer];
+              if (state.mode === 'panel' && (reviewers.length < 2 || reviewers.length > 3)) throw new Error('请选择 2 至 3 个审查工具');
+              item = { id: state.id, mode: state.mode, dir: from.dir, goal: text, tools: [from.tool, ...reviewers], rounds: state.rounds, from_terminal: from.terminal };
+              for (const tool of reviewers) {
+                if (state.mode === 'panel' && tool === from.tool) continue;
+                const rm = defaultModel(tool), re = defaultEffort(tool);
+                if (rm) (item.models ||= {})[tool] = rm;
+                if (re) (item.efforts ||= {})[tool] = re;
+              }
             }
             if (trimmedRules) item.rules = trimmedRules;
             const made = await work.work('team_start', { item });

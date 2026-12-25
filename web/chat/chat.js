@@ -9,7 +9,7 @@
   const $ = id => document.getElementById(id);
   const native = window.RemoteCliNative || null;
   const bridge = () => window.ProjectTerminal;
-  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi' };
+  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi', omp: 'OMP' };
   const CHAT_TOOLS = Object.keys(TOOLS);
   const iconOf = tool => ['claude', 'codex', 'agy'].includes(tool) ? tool : 'spark';
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
@@ -88,11 +88,14 @@
     if (node.readText === text && node.readRich === mode) return;
     node.readText = text; node.readRich = mode;
     // a long answer is set as plain text while it is written, and in full once it is
-    if (!canRich || (writing && text.length > 24000)) { node.className = node.className.replace(/\bmd\b/, '').trim() + ' plain'; node.style.whiteSpace = 'pre-wrap'; node.textContent = text; return; }
+    node.classList.toggle('md', mode);
+    node.classList.toggle('plain', !mode);
+    if (!mode) { node.style.whiteSpace = 'pre-wrap'; node.textContent = text; return; }
     node.style.whiteSpace = '';
     node.innerHTML = DOMPurify.sanitize(RemoteReplyMarkdown.parse(text),
       { FORBID_TAGS: ['style', 'form', 'button', 'textarea', 'select', 'input', 'img', 'iframe', 'video', 'audio'], FORBID_ATTR: ['style', 'src'] });
     RemoteReplyMarkdown.typeset(node);
+    RemoteReplyMarkdown.codeHeads(node);
     node.querySelectorAll('table').forEach(table => { const wrap = el('div', { className: 'wide' }); table.replaceWith(wrap); wrap.append(table); });
     // links are not followed from here: one to a file of the project opens it in the project's files, any other is its words
     node.querySelectorAll('a').forEach(a => {
@@ -153,7 +156,7 @@
   const CHAT_FEATURES = {
     claude: 'chat', codex: 'chat', agy: 'chat-agy',
     gemini: 'chat-gemini', opencode: 'chat-opencode', cursor: 'chat-cursor',
-    cline: 'chat-cline', kiro: 'chat-kiro', copilot: 'chat-copilot', pi: 'chat-pi'
+    cline: 'chat-cline', kiro: 'chat-kiro', copilot: 'chat-copilot', pi: 'chat-pi', omp: 'chat-omp'
   };
   const chatFeatureOk = (tool, dev) => {
     if (!tool || !CHAT_TOOLS.includes(tool)) return false;
@@ -177,7 +180,7 @@
   const draft = new RemoteConversation.Draft(location.pathname + ':' + draftScope);
   const pendingStore = new RemoteConversation.Draft(draft.key + ':delivery');
   let terminal = null, device = { online: true }, rest = '', items = new Map(), asks = new Map();
-  let state = 'starting', workingMode = '', since = 0, lastEnd = '', writing = '', lastError = '', drawn = false;
+  let state = 'starting', workingMode = '', since = 0, compactSince = 0, lastEnd = '', writing = '', lastError = '', drawn = false;
   const mine = new Map();        // what was written here and not given back yet, by the number it was sent under
   try {
     const pending = JSON.parse(pendingStore.get() || '[]');
@@ -196,6 +199,15 @@
 
   function clear() {
     items = new Map(); asks = new Map(); rest = ''; writing = ''; lastEnd = '';
+    state = 'starting'; workingMode = ''; since = compactSince = 0; lastError = ''; lastSeenPhase = '';
+    reader.deferred.clear();
+    lastWords = null;
+    tasks.clear();
+    dirty.clear();
+    expandedAsks.clear();
+    answering.clear();
+    $('asks').replaceChildren();
+    $('asks').hidden = true;
     said.replaceChildren();
     mine.forEach(p => { p.node = null; });
   }
@@ -214,18 +226,21 @@
     const body = el('div', { className: 'text md', hidden: true });
     const head = el('button', { type: 'button', ariaExpanded: 'false' }, el('span', { className: 'mark', ariaHidden: 'true', html: icon('many', 16) }),
       el('span', { className: 'what', textContent: kind === '结果' ? '子任务的结果已送回' : '子任务在等回答' }), chev());
-    head.onclick = () => {
-      const open = body.hidden;
+    let expanded = false;
+    const show = open => {
       if (open && !body.readText) setText(body, text, false);
       body.hidden = !open; head.setAttribute('aria-expanded', String(open)); node.classList.toggle('shut', !open);
     };
     const node = el('div', { className: 'relayed shut' }, head, body);
+    node.findText = text;
+    node.showMatch = active => show(active || expanded);
+    head.onclick = () => { expanded = body.hidden; show(expanded); };
     return node;
   }
   // ---- the tasks this conversation gave out (`task` events): one card each, brought up to date in place; a tap opens
   // the task's own conversation.
   const tasks = new Map();
-  const TASK_STATES = { running: '进行中', waiting: '等回答', completed: '已完成', failed: '未完成', cancelled: '已停止' };
+  const TASK_STATES = { queued: '排队', running: '进行中', waiting: '等回答', completed: '已完成', failed: '未完成', cancelled: '已停止' };
   function tookOf(e) {
     if (!e.ended || !e.started) return '';
     const s = Math.max(0, Math.round((e.ended - e.started) / 1000));
@@ -234,20 +249,24 @@
   function taskCard(e) {
     let card = tasks.get(e.id);
     if (!card) {
-      const tool = ['claude', 'codex', 'agy'].includes(e.tool) ? e.tool : '';
-      card = { node: el('button', { type: 'button', className: 'task' }), mark: el('span', { className: 'mark tool-' + (tool || 'codex'), ariaHidden: 'true', html: icon(iconOf(e.tool), 16) }),
+      card = { node: el('button', { type: 'button', className: 'task' }), mark: el('span', { ariaHidden: 'true' }),
         title: el('b'), line: el('span', { className: 'line' }), state: el('span', { className: 'state' }) };
       card.node.append(card.mark, el('span', { className: 'body' }, card.title, card.line), card.state, chev());
       tasks.set(e.id, card);
       // the card takes the place of the step that gave the task out: it says the same, and more
-      const step = Array.from(said.querySelectorAll('.step:not([data-task])')).reverse().find(n => /^派给 /.test((n.querySelector('.what') || {}).textContent || ''));
+      const step = Array.from(said.querySelectorAll('.step:not([data-task])')).reverse().find(n => /^(派给 |派出子任务)/.test((n.querySelector('.what') || {}).textContent || ''));
       if (step) { step.dataset.task = e.id; step.after(card.node); step.hidden = true; }
       else intoSteps(said, card.node);
     }
     card.node.onclick = () => { if (e.terminal) location.href = '?id=' + encodeURIComponent(e.terminal) + '&from=task'; };
+    if (card.tool !== e.tool) {       // (another AI may take the task over)
+      card.tool = e.tool;
+      card.mark.className = 'mark tool-' + (['claude', 'codex', 'agy'].includes(e.tool) ? e.tool : 'codex');
+      card.mark.innerHTML = icon(iconOf(e.tool), 16);
+    }
     card.node.dataset.state = e.state;
     card.title.textContent = (TOOLS[e.tool] || e.tool) + ' · ' + (e.title || '子任务');
-    card.line.textContent = e.state === 'completed' ? (e.said || '已交回结果') : e.state === 'waiting' ? '在等回答：' + (e.question || '') : e.state === 'running' ? (e.worktree ? '在独立工作树里进行' : '正在进行') : (e.error || '');
+    card.line.textContent = e.state === 'completed' ? (e.said || '已交回结果') : e.state === 'waiting' ? '在等回答：' + (e.question || '') : e.state === 'running' ? (e.note || (e.worktree ? '在独立工作树里进行' : '正在进行')) : (e.note || e.error || '');
     const took = tookOf(e);
     card.state.textContent = (TASK_STATES[e.state] || e.state) + (took ? ' · ' + took : '');
   }
@@ -304,32 +323,36 @@
     const out = el('pre', { hidden: true });
     const node = el('div', { className: 'step run' }, head, code, out);
     node.dataset.kind = look.icon;
-    head.onclick = () => { item.open = !stepOpen(item); reader.change(() => drawStep(item)); };
+    head.onclick = () => { item.open = !stepOpen(item); item.findOpen = false; reader.change(() => drawStep(item)); };
+    node.showMatch = active => { item.findOpen = active; drawStep(item); };
     Object.assign(item, { node, what, more, code, outNode: out, out: item.out || '' });
     return node;
   }
-  const stepOpen = item => item.open === undefined ? item.state !== 'ok' : item.open;
+  const stepOpen = item => item.findOpen || (item.open === undefined ? item.state !== 'ok' : item.open);
   function drawStep(item) {
     const output = item.out.replace(/\s+$/, '');
-    const open = stepOpen(item), end = item.outNode.scrollHeight - item.outNode.scrollTop - item.outNode.clientHeight < 40;
+    const open = stepOpen(item), end = open && !item.findOpen && item.state === 'run' &&
+      item.outNode.scrollHeight - item.outNode.scrollTop - item.outNode.clientHeight < 40;
     item.node.className = 'step ' + item.state + (open ? '' : ' shut');
     item.node.firstChild.setAttribute('aria-expanded', String(open));
     item.outNode.hidden = !open || !output;
     reader.paint(item.outNode, () => { if (item.outNode.textContent !== output) item.outNode.textContent = output; });
-    item.more.textContent = item.state === 'fail' ? '未完成' : '';
-    if (end && !reader.selected(item.outNode) && item.state === 'run' && !item.outNode.hidden) item.outNode.scrollTop = item.outNode.scrollHeight;
+    const label = item.state === 'fail' ? '未完成' : '';
+    if (item.more.textContent !== label) item.more.textContent = label;
+    if (end && !reader.selected(item.outNode) && !item.outNode.hidden) item.outNode.scrollTop = item.outNode.scrollHeight;
   }
   // A thought: open while it is written, then its first line, opened by a tap.
   function thoughtNode(item) {
     const what = el('span', { className: 'what' });
     const head = el('button', { type: 'button', ariaExpanded: 'false' }, el('span', { className: 'mark', ariaHidden: 'true', html: icon('think', 16) }), what, chev());
     const node = el('div', { className: 'thought' }, head);
-    head.onclick = () => { item.open = !thoughtOpen(item); reader.change(() => drawThought(item)); };
+    head.onclick = () => { item.open = !thoughtOpen(item); item.findOpen = false; reader.change(() => drawThought(item)); };
+    node.showMatch = active => { item.findOpen = active; drawThought(item); };
     Object.assign(item, { node, what });
     drawThought(item);
     return node;
   }
-  const thoughtOpen = item => item.open === undefined ? !!item.id && item.id === writing : item.open;
+  const thoughtOpen = item => item.findOpen || (item.open === undefined ? !!item.id && item.id === writing : item.open);
   function drawThought(item) {
     const open = thoughtOpen(item), words = item.text.trim();
     item.node.hidden = !words;
@@ -389,22 +412,19 @@
   // what came for an item this page has not seen (its beginning was before what the relay still keeps)
   const found = (id, kind) => items.get(id) || add({ id, kind, text: '' });
   const dirty = new Set();
-  let frame = 0;
-  function later(item) { dirty.add(item); if (!frame) frame = requestAnimationFrame(redraw); }
+  // receive() already groups each batch in one reader change.
   function redraw() {
-    frame = 0;
-    reader.change(() => { dirty.forEach(item => {
+    dirty.forEach(item => {
       if (item.kind === 'step') drawStep(item);
       else if (item.kind === 'text') setText(item.node, item.text, item.id === writing);
       else if (item.kind === 'thought') drawThought(item);
       else item.node.textContent = item.text;
-    }); });
+    });
     dirty.clear();
   }
   function earlier(messages, more, showDivide = true) {
     // what was said before it was gone on with here: above, as the conversation's window shows it
-    const box = el('div', { className: 'before' });
-    box.style.display = 'contents';
+    const box = document.createDocumentFragment();
     if (more) box.append(el('p', { className: 'earlier', textContent: '更早的内容在电脑上' }));
     let words = null;      // the last answer before the next message, which gets the meta line
     const close = () => { if (words) words.node.after(metaNode(words.text, 0, false)); words = null; };
@@ -429,25 +449,33 @@
   }
   function apply(e) {
     switch (e.t) {
-      case 'state': state = e.state; workingMode = state === 'busy' && e.working_mode ? String(e.working_mode) : ''; since = e.at || Date.now(); if (state !== 'busy' && state !== 'confirm') write(''); break;
+      case 'state': {
+        const at = e.at || Date.now();
+        if (state !== 'busy' || e.state !== 'busy' || e.working_mode === 'monitoring') since = at;
+        state = e.state;
+        workingMode = state === 'busy' && e.working_mode ? String(e.working_mode) : '';
+        compactSince = workingMode === 'compacting' ? at : 0;
+        if (state !== 'busy' && state !== 'confirm') write('');
+        break;
+      }
       case 'history': earlier(e.messages, e.more); break;
       case 'item': add(e); break;
-      case 'more': { const item = found(e.id, 'text'); item.text += e.text; if (writing !== e.id) write(e.id); later(item); break; }
-      case 'set': { const item = found(e.id, 'text'); item.text = e.text; later(item); break; }
+      case 'more': { const item = found(e.id, 'text'); item.text += e.text; if (writing !== e.id) write(e.id); dirty.add(item); break; }
+      case 'set': { const item = found(e.id, 'text'); item.text = e.text; dirty.add(item); break; }
       case 'out': {
         const item = found(e.id, 'step');
         item.out += e.text;
         if (item.out.length > OUT_MOST) item.out = '…\n' + item.out.slice(-OUT_MOST);
-        later(item); break;
+        dirty.add(item); break;
       }
       case 'done': {
         const item = found(e.id, 'step');
         item.state = e.ok ? 'ok' : 'fail';
         if (e.result && !item.out) item.out = e.result;
-        later(item); break;
+        dirty.add(item); break;
       }
       case 'ask': asks.set(e.id, e); drawAsks(); break;
-      case 'answered': asks.delete(e.id); drawAsks(); break;
+      case 'answered': asks.delete(e.id); answering.delete(e.id); expandedAsks.delete(e.id); drawAsks(); break;
       case 'turn':
         write('');
         endTurn(lastWords); lastWords = null;
@@ -507,12 +535,12 @@
     line.className = kind;
     $('standing').textContent = startingChat
       ? '正在启动并发送…'
-      : (kind === 'busy' && workingMode === 'monitoring')
-        ? '等待后台任务'
+      : kind === 'busy'
+        ? (workingMode === 'compacting' ? '正在压缩上下文' : workingMode === 'monitoring' ? '等待后台任务' : '已工作')
         : kind === 'ended'
           ? (lazy ? (standbyMode ? '未启动 · 发消息即继续' : '对话已结束 · 发消息即继续') : '对话已结束')
-          : ({ off: '电脑离线', starting: '正在启动', busy: '已工作', confirm: '等你确认', idle: idleLabel() }[kind] || '');
-    $('clock').textContent = kind === 'busy' && since ? worked(Date.now() - since) : '';
+          : ({ off: '电脑离线', starting: '正在启动', confirm: '等你确认', idle: idleLabel() }[kind] || '');
+    $('clock').textContent = kind === 'busy' && since ? worked(Date.now() - (compactSince || since)) : '';
     // the round button at the end: a stop while it works and nothing is written, the arrow otherwise
     const working = kind === 'busy' || kind === 'confirm', typed = !!$('box').value.trim() || !!(picker && picker.count);
     $('stop').hidden = !working;
@@ -557,6 +585,9 @@
     button.className = 'tool-' + (['claude', 'codex', 'agy'].includes(tool) ? tool : 'codex') + (label || pendingSwitch ? ' custom' : '');
     button.setAttribute('aria-label', (TOOLS[tool] || tool) + ' · ' + (label || '默认模型'));
     button.title = label || TOOLS[tool];
+    const model = (pendingSwitch || terminal).model;
+    const name = model && window.RemoteTeamDefaults ? RemoteTeamDefaults.modelLabel(tool, model, modelCatalog) : model;
+    if ($('model-label').textContent !== (name || TOOLS[tool] || tool)) $('model-label').textContent = name || TOOLS[tool] || tool;
     if (paramsDrawn !== tool) { $('params-icon').innerHTML = icon(iconOf(tool), 18); paramsDrawn = tool; }
   }
   function teamUrl(teamId) {
@@ -614,12 +645,42 @@
     if (ref && !reader.selected(ref)) openFile(ref.dataset.path || ref.title);
   });
   $('latest').onclick = () => said.scrollTo({ top: said.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  $('questions').onclick = async () => {
+    const prompts = said.querySelectorAll('.user:not(.going)');
+    if (!prompts.length) return toast('还没有已发送的提问');
+    const { ui } = RemoteSheet;
+    const target = await RemoteSheet.open({ title: '我的提问', build(p) {
+      const list = ui.group();
+      let end = prompts.length;
+      function earlier() {
+        const start = Math.max(0, end - 20);
+        while (end > start) {
+          const node = prompts[--end];
+          const words = (node.querySelector('.words') || node).textContent.trim();
+          list.append(ui.row({ id: 'question-' + end, label: `${end + 1}. ${words.slice(0, 80) || '附件'}`,
+            go: () => p.sheet.close(node) }));
+        }
+        if (end) {
+          const more = ui.row({ label: '更早的提问', go: () => { more.remove(); earlier(); } });
+          list.append(more);
+        }
+      }
+      earlier();
+      p.body.append(list);
+    } }).result;
+    if (target && said.contains(target)) target.scrollIntoView({ block: 'start' });
+  };
 
   // ---- what the bridge gives: the terminal, and the pieces of its output
-  let lastSeenAck = '';
+  let lastSeenAck = '', lastSeenPhase = '';
   function markSeen() {
     if (!terminal || !terminal.id || document.hidden) return;
     const phaseAt = Number(terminal.phase_at) || 0;
+    const key = terminal.id + ':' + phaseAt;
+    const phase = key + ':' + terminal.phase + ':' + !!terminal.done;
+    if (lastSeenPhase === phase) return;
+    lastSeenPhase = phase;
+    if (!phaseAt && !terminal.done && terminal.phase !== 'done') lastSeenAck = '';
     const stamp = Math.max(phaseAt, Number(terminal.created) || 0, Date.now());
     try {
       const map = JSON.parse(localStorage.getItem('rcli-seen') || '{}') || {};
@@ -629,7 +690,6 @@
       }
     } catch (error) { /* private window */ }
     if (native && native.seen) native.seen(terminal.id, String(Math.floor(stamp)));
-    const key = terminal.id + ':' + phaseAt;
     if ((terminal.done || terminal.phase === 'done') && lastSeenAck !== key) {
       lastSeenAck = key;
       fetch('../api/terminal', {
@@ -730,10 +790,14 @@
       if (document.activeElement === box && atEnd()) toEnd();
     }, { passive: true });
   }
-  box.addEventListener('keydown', event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); $('write').requestSubmit(); } });
+  box.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' || !(event.ctrlKey || event.metaKey) || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat) $('write').requestSubmit();
+  });
   // The picture button, shown where the computer takes pictures with a message and the conversation is in a project.
   let sendingPictures = false, pictureAsked = false;
-  const picker = new RemoteAttach.Picker({ form: $('write'), before: $('box'), base: '../', dir: () => terminal ? terminal.dir : '', toast, changed: () => stands() });
+  const picker = new RemoteAttach.Picker({ form: $('write'), before: $('questions'), base: '../', dir: () => terminal ? terminal.dir : '', toast, changed: () => stands() });
   function canPicture() {
     if (pictureAsked || !terminal) return;
     pictureAsked = true;
@@ -939,6 +1003,17 @@
   async function reopen(form, more = {}) {
     const { tool, dir, session, id: was } = terminal;
     const tail = () => bridge().teamQuery ? bridge().teamQuery() : (new URLSearchParams(location.search).get('from') === 'bench' ? '&from=bench' : '');
+    if (form === 'chat' && terminal.state !== 'closed' && 'model' in more && work.has('chat-model') && work.has('reopen')) {
+      const { model, effort, mode } = more;
+      const started = await work.terminal({
+        action: 'start', tool, dir, form, reopen: was, model, effort: effort || '',
+        ...(mode && mode !== terminal.mode ? { mode } : {})
+      });
+      new RemoteConversation.Draft(location.pathname + ':' + started.terminal).set(box.value);
+      draft.clear(box.value);
+      location.replace('?id=' + encodeURIComponent(started.terminal) + tail());
+      return;
+    }
     // shown the other way as it is: the computer ends this one and goes on with it in one step (`reopen`)
     if (!Object.keys(more).length && form !== 'chat' && session && terminal.state !== 'closed' && work.has('reopen') && (tool === 'claude' || tool === 'codex')) {
       const { status, body } = await bridge().post({ action: 'start', id: newId(), tool, dir, reopen: was });
@@ -1110,7 +1185,9 @@
     },
     skins: () => [], spacings: () => [], screenText: () => said.innerText
   };
-  setInterval(() => { if (state === 'busy') $('clock').textContent = since ? worked(Date.now() - since) : ''; }, 1000);
+  setInterval(() => {
+    if ($('stands').className === 'busy') $('clock').textContent = worked(Date.now() - (compactSince || since));
+  }, 1000);
   paint();
   grow();
   document.addEventListener('DOMContentLoaded', async () => {

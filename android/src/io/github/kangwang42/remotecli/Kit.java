@@ -3,9 +3,14 @@ package io.github.kangwang42.remotecli;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -43,9 +48,11 @@ final class Kit {
         for (int i = 0; i < SKINS.length; i++) if (SKINS[i][0] == (background & 0xffffff)) return NAMES[i];
         return "";
     }
-    /** The skin a new installation starts with. */
+    /** Light fallback for unknown palette names. */
     static final int PAPER = 0xfff2f3f7;
     private final Activity activity;
+    private boolean pixel;
+    private Bitmap stationCat;
     int BG, PANEL, RAISED, LINE, INK, MUTED, ACCENT, ON_ACCENT, GOOD, BUSY, BAD;
     private int SUB, CARD_BORDER, DIVIDER, ACCENT_SOFT, ACCENT_INK, BUSY_SOFT, BUSY_INK, BUSY_DOT, GOOD_SOFT, GOOD_INK, GOOD_DOT, BAD_SOFT;
 
@@ -64,6 +71,7 @@ final class Kit {
         BUSY_SOFT = 0xff000000 | skin[16]; BUSY_INK = 0xff000000 | skin[17]; BUSY_DOT = 0xff000000 | skin[18];
         GOOD_SOFT = 0xff000000 | skin[19]; GOOD_INK = 0xff000000 | skin[20]; GOOD_DOT = 0xff000000 | skin[21];
         BAD_SOFT = 0xff000000 | skin[22];
+        pixel = "pixel".equals(name(BG));
     }
 
     // ---- Semantic design tokens derived directly from the active skin (no hardcoded light theme bleed)
@@ -96,6 +104,7 @@ final class Kit {
         if ("qoder".equals(tool)) return "QD";
         if ("cline".equals(tool)) return "CL";
         if ("pi".equals(tool)) return "PI";
+        if ("omp".equals(tool)) return "OM";
         return "";
     }
     int toolBadgeBg(String tool) {
@@ -106,7 +115,7 @@ final class Kit {
         if ("opencode".equals(tool)) return day ? 0xffe6f6ec : 0xff153224;
         if ("qoder".equals(tool)) return day ? 0xffeef1ff : 0xff1b2548;
         if ("cline".equals(tool)) return day ? 0xfff3e8ff : 0xff2d1b4e;
-        if ("pi".equals(tool)) return day ? 0xfffef3c7 : 0xff3b2a10;
+        if ("pi".equals(tool) || "omp".equals(tool)) return day ? 0xfffef3c7 : 0xff3b2a10;
         return RAISED;
     }
     int toolBadgeFg(String tool) {
@@ -117,7 +126,7 @@ final class Kit {
         if ("opencode".equals(tool)) return day ? 0xff15803d : 0xff86efac;
         if ("qoder".equals(tool)) return day ? 0xff2445c8 : 0xff9dbbf7;
         if ("cline".equals(tool)) return day ? 0xff7c3aed : 0xffd8b4fe;
-        if ("pi".equals(tool)) return day ? 0xff9a5b00 : 0xfffcd34d;
+        if ("pi".equals(tool) || "omp".equals(tool)) return day ? 0xff9a5b00 : 0xfffcd34d;
         return INK;
     }
 
@@ -128,7 +137,7 @@ final class Kit {
     int rim() { return light(BG) ? tint(INK, 18) : tint(0xffffffff, 20); }
     /** Soft elevation for cards on light themes; flat layered contrast on dark themes. */
     void elevate(View view, float depthDp) {
-        if (!light(BG)) { view.setElevation(0); return; }
+        if (pixel || !light(BG)) { view.setElevation(0); return; }
         view.setElevation(dp(depthDp));
         if (Build.VERSION.SDK_INT >= 28) {
             view.setOutlineAmbientShadowColor(tint(INK, 16));
@@ -181,14 +190,52 @@ final class Kit {
         return view;
     }
     GradientDrawable shape(int fill, int stroke, float radius) {
+        if (pixel && radius >= 8 && Color.alpha(fill) == 255) {
+            return new PixelSurface(fill, stroke, dp(1));
+        }
         GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(fill); drawable.setCornerRadius(dp(radius)); if (stroke != 0) drawable.setStroke(dp(1), stroke);
+        drawable.setColor(fill); drawable.setCornerRadius(dp(pixel ? Math.min(2, radius) : radius)); if (stroke != 0) drawable.setStroke(dp(1), stroke);
         return drawable;
     }
     GradientDrawable hairlineShape(int fill, int stroke, float radius) {
         GradientDrawable drawable = new GradientDrawable();
-        drawable.setColor(fill); drawable.setCornerRadius(dp(radius)); if (stroke != 0) drawable.setStroke(hairline(), stroke);
+        drawable.setColor(fill); drawable.setCornerRadius(dp(pixel ? Math.min(2, radius) : radius)); if (stroke != 0) drawable.setStroke(hairline(), stroke);
         return drawable;
+    }
+    private static final class PixelSurface extends GradientDrawable {
+        private final Paint bevel = new Paint();
+        private final int unit;
+        PixelSurface(int fill, int stroke, int unit) {
+            this.unit = unit;
+            setCornerRadius(2 * unit);
+            setColor(fill);
+            if (stroke != 0) setStroke(unit, stroke);
+        }
+        @Override public void draw(Canvas canvas) {
+            super.draw(canvas);
+            android.graphics.Rect r = getBounds();
+            if (r.height() < 16 * unit) return;
+            bevel.setColor(0x50ffffff);
+            canvas.drawRect(r.left + unit, r.top + unit, r.right - unit, r.top + 2 * unit, bevel);
+            bevel.setColor(0x2537334a);
+            canvas.drawRect(r.left + unit, r.bottom - 3 * unit, r.right - unit, r.bottom - unit, bevel);
+        }
+    }
+    void decorateHeading(TextView title) {
+        if (!pixel) return;
+        if (stationCat == null) {
+            try (java.io.InputStream stream = activity.getAssets().open("web/themes/assets/station-cats.webp")) {
+                Bitmap sheet = BitmapFactory.decodeStream(stream);
+                if (sheet == null) return;
+                int size = sheet.getWidth() / 3;
+                stationCat = Bitmap.createBitmap(sheet, size, size, size, size);
+            } catch (java.io.IOException missing) { return; }
+        }
+        BitmapDrawable icon = new BitmapDrawable(activity.getResources(), stationCat);
+        icon.setFilterBitmap(false);
+        icon.setBounds(0, 0, dp(40), dp(40));
+        title.setCompoundDrawablesRelative(icon, null, null, null);
+        title.setCompoundDrawablePadding(dp(8));
     }
     LinearLayout cardBox(float radius) {
         LinearLayout card = column();
@@ -400,6 +447,7 @@ final class Kit {
         LinearLayout head = row();
         LinearLayout titles = column();
         TextView name = bold(title, 31, INK);
+        decorateHeading(name);
         name.setIncludeFontPadding(false); name.setLineSpacing(0, 1f); name.setLetterSpacing(-0.02f);
         titles.addView(name);
         if (under != null) titles.addView(under, below(4));

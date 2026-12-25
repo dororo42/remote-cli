@@ -11,6 +11,7 @@ command to the background, ends the turn, and goes on by itself when the command
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -73,6 +74,30 @@ def lines():
 
 
 # ---- Claude Code
+def in_team(text):
+    """Whether the words are a collaboration's or a task's, where the check wants those answered at once."""
+    return bool(os.environ.get("STANDIN_TEAM_AUTO")) and any(mark in text for mark in ("【协作任务", "【子任务", "【用户"))
+
+
+def give_out(args, task):
+    """Calls `delegate_task` as Codex does: through the bridge its command line names (Peers.cs). What it answered."""
+    given = {}
+    for one in args:
+        found = re.match(r"mcp_servers\.\w+\.(command|args)=(.*)", one, re.S)
+        if found:
+            given[found[1]] = re.findall(r"'([^']*)'", found[2])
+    bridge = subprocess.Popen(given["command"] + given["args"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8")
+    try:
+        for number, method, params in ((1, "initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "standin", "version": "1"}}),
+                                       (2, "tools/call", {"name": "delegate_task", "arguments": task})):
+            bridge.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
+            bridge.stdin.flush()
+            answer = json.loads(bridge.stdout.readline())
+        return answer["result"]["content"][0]["text"]
+    finally:
+        bridge.kill()
+
+
 def claude(args):
     record_standin("STANDIN_MODEL_LOG", args)
     session = args[args.index("--session-id") + 1] if "--session-id" in args else args[args.index("--resume") + 1]
@@ -152,7 +177,7 @@ def claude(args):
         put({"type": "user", "message": {"role": "user", "content": text}, "session_id": session, "uuid": str(uuid.uuid4())})
         if "只读请教" in text or "继续请教" in text:
             return peer_reply(text)
-        if os.environ.get("STANDIN_TEAM_AUTO") and ("【协作任务" in text or "【用户新一轮要求" in text):
+        if in_team(text):
             record_standin("STANDIN_CLAUDE_LOG", {"event": "turn", "args": args, "text": text[:160]})
             reply = "已完成执行成员子任务并自测通过。"
             said(reply)
@@ -255,6 +280,14 @@ def codex(args):
     def turn(text, client):
         turn_id = state["turn"]
         note("turn/started", threadId=state["thread"], turn={"id": turn_id, "status": "inProgress", "items": []})
+        gate = os.environ.get("STANDIN_COMPACT_GATE")
+        if gate and not Path(gate).exists():
+            compact = {"type": "contextCompaction", "id": "compact-" + turn_id}
+            note("item/started", threadId=state["thread"], turnId=turn_id, item=compact)
+            while not Path(gate).exists():
+                if stop.wait(0.05):
+                    return ended("interrupted", None)
+            note("item/completed", threadId=state["thread"], turnId=turn_id, item=compact)
         note("item/started", threadId=state["thread"], turnId=turn_id, item={"type": "userMessage", "id": "u-" + uuid.uuid4().hex[:8], "clientId": client, "content": [{"type": "text", "text": text}]})
         record_standin("STANDIN_PROMPT_LOG", {"tool": "codex", "session": state["thread"], "method": state["mode"], "text": text})
         append_transcript(state["transcript"], {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
@@ -275,15 +308,12 @@ def codex(args):
             note("item/started", item={"type": "agentMessage", "id": msg_id, "text": ""}, threadId=state["thread"], turnId=turn_id)
             note("item/completed", item={"type": "agentMessage", "id": msg_id, "text": reply}, threadId=state["thread"], turnId=turn_id)
             return ended("completed", None)
-        if os.environ.get("STANDIN_TEAM_AUTO") and ("【协作任务" in text or "【用户新一轮要求" in text):
+        if in_team(text):
             msg_id = "msg_" + uuid.uuid4().hex[:10]
-            if "【协作任务 · 领队验收" in text:
-                reply = "VERIFIED: 运行单元与集成检查全部通过\nDONE: 验收通过并完成任务"
-            elif "【协作任务 · 领队】" in text or "【用户新一轮要求" in text:
-                if "ASSIGN member-1 codex:" in text:
-                    reply = "开始自动组队。\nASSIGN member-1 claude: 实现并自测目标改动"
-                else:
-                    reply = "开始分派。\nASSIGN member-1: 实现并自测目标改动"
+            if text.startswith("【子任务结果】"):
+                reply = "成员的改动已合并，检查全部通过。"
+            elif "【协作任务 · 领队】" in text or "【用户补充】" in text:
+                reply = give_out(args, {"task": "实现并自测目标改动", "title": "实现", "kind": "ui"})
             else:
                 reply = "已完成执行成员子任务。"
             note("item/started", item={"type": "agentMessage", "id": msg_id, "text": ""}, threadId=state["thread"], turnId=turn_id)
@@ -355,15 +385,25 @@ def codex(args):
         if method == "initialize":
             put({"id": number, "result": {"userAgent": "stand-in", "platformOs": "windows"}})
         elif method == "model/list":
-            put({"id": number, "result": {"data": [
-                {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "hidden": False, "isDefault": True, "defaultReasoningEffort": "medium",
-                 "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}, {"reasoningEffort": "ultra"}]},
-                {"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "displayName": "GPT-6.2 Astra", "hidden": False, "isDefault": False, "defaultReasoningEffort": "high",
-                 "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}]},
-                {"id": "gpt-5.4", "model": "gpt-5.4", "displayName": "GPT-5.4", "hidden": False, "isDefault": False, "defaultReasoningEffort": "medium",
-                 "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]},
-                {"id": "hidden-model", "model": "hidden-model", "displayName": "Hidden", "hidden": True, "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
-            ]}})
+            override = os.environ.get("STANDIN_CODEX_MODELS_FILE")
+            if override and Path(override).exists():
+                payload = json.loads(Path(override).read_text(encoding="utf-8"))
+                data = payload.get("data", payload) if isinstance(payload, dict) else payload
+                put({"id": number, "result": {"data": data}})
+            else:
+                put({"id": number, "result": {"data": [
+                    {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "displayName": "GPT-6.2 Sol", "hidden": False, "isDefault": True, "defaultReasoningEffort": "medium",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}, {"reasoningEffort": "ultra"}]},
+                    {"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "displayName": "GPT-6.2 Astra", "hidden": False, "isDefault": False, "defaultReasoningEffort": "high",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}, {"reasoningEffort": "xhigh"}]},
+                    {"id": "gpt-5.4", "model": "gpt-5.4", "displayName": "GPT-5.4", "hidden": False, "isDefault": False, "defaultReasoningEffort": "medium",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]},
+                    {"id": "hidden-model", "model": "hidden-model", "displayName": "Hidden", "hidden": True, "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
+                ]}})
+        elif method == "config/read":
+            override = os.environ.get("STANDIN_CODEX_CONFIG_FILE")
+            cfg = json.loads(Path(override).read_text(encoding="utf-8")) if override and Path(override).exists() else {}
+            put({"id": number, "result": {"config": cfg}})
         elif method in ("thread/start", "thread/resume"):
             state["sandbox"] = params.get("sandbox") or ""
             state["cwd"] = params.get("cwd") or os.getcwd()
@@ -449,7 +489,7 @@ def agy(args):
         put({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": state["session"], "update": what}})
 
     def turn(number, text):
-        if os.environ.get("STANDIN_TEAM_AUTO") and ("【协作任务" in text or "【用户新一轮要求" in text):
+        if in_team(text):
             update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "已完成执行成员子任务并自测通过。"})
             return ended(number, "end_turn", None)
         if "只读请教" in text or "继续请教" in text:

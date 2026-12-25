@@ -24,6 +24,43 @@ class TerminalRelayTests(unittest.TestCase):
         self.relay.agent({"info": self.info, "acks": [{"id": payload["id"]}], "terminals": [{"id": self.terminal, "state": "running"}]}, now=1003)
         return payload
 
+    def test_history_pages_follow_sequence_gaps_and_keep_nearest_bytes(self):
+        self.start()
+        terminal = self.terminal
+        self.assertFalse(self.relay.thread_history_window(terminal, before_seq=1)["has_more"])
+        seqs = [n * 3 for n in range(1, 18)]
+        # Twelve chunks of 90,000 UTF-8 bytes exceed the 1 MiB response budget.
+        self.relay.agent({"info": self.info, "output": [
+            {"terminal": terminal, "seq": seq, "data": "字" * 30000} for seq in seqs
+        ]}, now=1004)
+        window = self.relay.thread_history_window(terminal, before_seq=50)
+        self.assertEqual([c["seq"] for c in window["items"]], seqs[5:16])
+        self.assertTrue(window["has_more"])
+        self.assertEqual(window["after"], 51)
+        previous = self.relay.thread_history_window(terminal, before_seq=window["items"][0]["seq"])
+        self.assertEqual([c["seq"] for c in previous["items"]], seqs[:5])
+        self.assertFalse(previous["has_more"])
+        self.assertEqual(self.relay.thread_history_window(terminal, before_seq=3)["items"], [])
+        for invalid in (0, -1, 1.5, "12", True):
+            with self.assertRaises(RemoteError):
+                self.relay.thread_history_window(terminal, before_seq=invalid)
+
+    def test_chat_turn_boundary_keeps_whole_mixed_and_split_chunks(self):
+        busy = '{"t":"state","state":"busy"}\n'
+        user = '{"t":"item","kind":"user","text":"next"}\n'
+        text = '{"t":"item","kind":"text","text":"reply"}\n'
+        mixed = {"data": busy + user + text}
+        # A single flush can carry two turns. Never split one sequence between pages.
+        pair = {"data": busy + user + text + user + text}
+        self.assertEqual(tr._recent_chat_start([mixed] * 5 + [pair] + [mixed] * 8), 5)
+        self.assertEqual(tr._recent_chat_start([mixed] * 14), 4)
+        self.assertEqual(tr._recent_chat_start([mixed] * 9), 0)
+        for prefix in ('{"t":"out","text":"continued"}\n', '{"t":"answered","id":"prior"}\n', text, 'broken\n'):
+            self.assertEqual(tr._recent_chat_start([{"data": text}] * 75 + [{"data": prefix + user}]), 0)
+        split = [{"data": text}] * 74 + [{"data": user[:-2]}, {"data": user[-2:] + user}]
+        self.assertEqual(tr._recent_chat_start(split), 0)
+        self.assertEqual(tr._recent_chat_start(split + [mixed]), len(split))
+
     def test_agy_processes_are_separate_from_interactive_terminals(self):
         request = {"action": "start", "id": "a" * 32, "tool": "agy", "dir": "demo"}
         sid = "11111111-2222-3333-4444-555555555555"
@@ -73,6 +110,24 @@ class TerminalRelayTests(unittest.TestCase):
         self.relay.agent({"info": self.info}, now=1008)
         with self.assertRaisesRegex(RemoteError, "远控已关闭"):
             self.relay.command(dict(request, id="c" * 32), now=1009)
+
+    def test_omp_quick_approval_and_desk_presence(self):
+        self.info.update(features=["chat", "chat-omp"], tools=["omp"], at_desk=True)
+        self.relay.agent({"info": self.info}, now=1001)
+        start = dict(action="start", id="a" * 32, tool="omp", dir="demo", history=False, form="chat")
+        terminal = self.relay.command(start, now=1002)["terminal"]
+        approval = dict(id="abcdef12", text="echo test")
+        item = dict(id=terminal, state="running", status="confirm", form="chat", ask="echo test", approval=approval)
+        self.relay.agent({"info": self.info, "acks": [{"id": start["id"]}], "terminals": [item]}, now=1003)
+        view = self.relay.overview(now=1004)
+        self.assertTrue(view["device"]["at_desk"])
+        self.assertEqual(view["terminals"][0]["approval"], approval)
+        self.info.pop("at_desk")
+        item["ask"] = "different request"
+        self.relay.agent({"info": self.info, "terminals": [item]}, now=1005)
+        view = self.relay.overview(now=1006)
+        self.assertFalse(view["device"]["at_desk"])
+        self.assertNotIn("approval", view["terminals"][0])
 
     def test_a_chat_is_a_terminal_whose_output_is_its_events(self):
         start = {"action": "start", "id": "a" * 32, "tool": "claude", "dir": "demo", "history": False, "form": "chat", "text": "结算页的金额\n有时多一位小数"}
@@ -164,12 +219,31 @@ class TerminalRelayTests(unittest.TestCase):
             with self.assertRaises(RemoteError):
                 self.relay.command(tune, now=1006)
         self.relay.agent({"info": self.info, "terminals": [original]}, now=1007)
-        for extra in (dict(mode="full"), dict(form=""), dict(session=session), dict(worktree=True)):
+        for extra in (dict(mode="invalid"), dict(form=""), dict(session=session), dict(worktree=True)):
             with self.assertRaises(RemoteError):
                 self.relay.command(dict(tune, **extra), now=1008)
         reopened = self.relay.command(tune, now=1009)["terminal"]
         result = next(t for t in self.relay.overview(now=1009)["terminals"] if t["id"] == reopened)
         self.assertEqual((result["session"], result["mode"], result["model"], result["effort"]), (session, "read", "sonnet", "high"))
+
+    def test_model_change_can_replace_an_unsaved_chat(self):
+        self.info["features"] = ["chat", "reopen", "chat-model"]
+        self.relay.agent({"info": self.info}, now=1001)
+        start = dict(action="start", id="a" * 32, tool="codex", dir="demo", form="chat")
+        original = self.relay.command(start, now=1002)["terminal"]
+        self.relay.agent({"info": self.info, "terminals": [
+            dict(id=original, state="running", status="idle", mode="read"),
+        ], "acks": [{"id": start["id"]}]}, now=1003)
+        tune = dict(start, id="b" * 32, reopen=original, model="gpt-5.4", mode="edit")
+        replacement = self.relay.command(tune, now=1004)["terminal"]
+        session = "11111111-2222-3333-4444-555555555555"
+        answer = {"replaced_empty": True}
+        self.relay.agent({"info": self.info, "terminals": [
+            dict(id=replacement, session=session, state="running", status="idle", mode="edit", model="gpt-5.4"),
+        ], "acks": [{"id": tune["id"], "result": answer}]}, now=1005)
+        self.assertEqual(self.relay.command(tune, now=1006)["result"], answer)
+        terminals = self.relay.overview(now=1006)["terminals"]
+        self.assertEqual([(t["id"], t["session"], t["mode"]) for t in terminals], [(replacement, session, "edit")])
 
     def test_cold_restart_reopens_same_form_and_preserves_session_model_and_mode(self):
         self.info["features"] = ["chat", "reopen", "chat-model"]
@@ -646,6 +720,22 @@ class TerminalRelayTests(unittest.TestCase):
         asking.join(5)
         return {k: v for k, v in asked.items() if k not in ("at", "terminal")}, got.get("value")
 
+    def test_panel_requires_support_and_distinct_reviewers(self):
+        self.info.update(tools=["claude", "codex", "agy"], features=["work", "chat", "chat-agy", "teams", "teams-v2", "teams-promote"])
+        self.relay.agent({"info": self.info}, now=1001)
+        item = dict(id="d"*32, mode="panel", dir="demo", goal="核对当前稿", tools=["claude", "codex", "agy"], rounds=3, from_terminal="f"*32)
+        with self.assertRaisesRegex(RemoteError, "不支持会审"):
+            self.relay.work(dict(id="a"*32, action="team_start", item=item), now=1002, wait=0)
+        self.info["features"].append("teams-panel")
+        self.relay.agent({"info": self.info}, now=1003)
+        self.assertIn("teams-panel", self.relay.overview(now=1003)["device"]["features"])
+        for bad in (dict(item, tools=["claude", "codex"]), dict(item, tools=["claude", "codex", "codex"]),
+                    dict(item, discuss=True), dict(item, rounds=0), dict(item, rounds=11)):
+            with self.assertRaises(RemoteError):
+                self.relay.work(dict(id="b"*32, action="team_start", item=bad), now=1003, wait=0)
+        asked, _ = self._carried(dict(id="c"*32, action="team_start", item=item), {"team": {}})
+        self.assertEqual(asked["item"], item)
+
     def test_a_team_member_model_is_checked_and_passed_on(self):
         # a computer without `teams-models`: no list, no model with a task or a swap (an empty choice is the default)
         self.info.update(tools=["claude", "codex", "agy"], features=["work", "chat", "chat-agy", "teams", "teams-v2"])
@@ -664,6 +754,8 @@ class TerminalRelayTests(unittest.TestCase):
         listed = {"models": {"codex": [{"id": "gpt-5.1-codex", "label": "GPT-5.1 Codex"}], "claude": [], "agy": []}}
         asked, got = self._carried({"id": "3" * 32, "action": "team_models"}, listed)
         self.assertEqual((asked, got), ({"id": "3" * 32, "action": "work_team_models"}, listed))
+        asked_ref, got_ref = self._carried({"id": "9" * 32, "action": "team_models", "refresh": True}, listed)
+        self.assertEqual((asked_ref, got_ref), ({"id": "9" * 32, "action": "work_team_models", "refresh": True}, listed))
         for wrong in ({"agy": "gemini-3-pro"}, {"claude": "a b"}, {"claude": "x;rm -rf"}, {"claude": 5}, ["sonnet"], {"claude": "-x"}, {"claude": "a" * 81}):
             with self.assertRaisesRegex(RemoteError, "模型选择无效"):
                 self.relay.work({"id": "4" * 32, "action": "team_start", "item": dict(item, models=wrong)}, now=1004, wait=0)
@@ -1298,6 +1390,15 @@ class TerminalRelayTests(unittest.TestCase):
         self.relay.agent({"info": info, "acks": [{"id": again["id"], "error": "", "result": {"same": True, "stamp": again["since"], "status": "busy"}}]}, now=1004)
         waiting.join(5)
         self.assertEqual(answers["same"], {"same": True, "stamp": again["since"], "status": "busy"})
+        for key, stamp in (("4", "u1700000000000"), ("5", "2048.638000000000000000,u1700000000000.h3")):
+            follow = dict(again, id=key * 32, since=stamp)
+            waiting = threading.Thread(target=lambda: answers.update(follow=self.relay.conversation(follow, now=1004, wait=5)))
+            waiting.start()
+            request = self.relay.pull({"instance": self.info["instance"], "wait": 3})["operations"][0]
+            self.assertEqual(request["since"], stamp)
+            self.relay.agent({"info": info, "acks": [{"id": follow["id"], "error": "", "result": {"same": True}}]}, now=1004)
+            waiting.join(5)
+            self.assertEqual(answers.pop("follow"), {"same": True})
         # anything else in its place is not passed on
         waiting = threading.Thread(target=lambda: answers.update(odd=self.relay.conversation(dict(ask, id="e" * 32, since="x; rm"), now=1005, wait=5)))
         waiting.start()

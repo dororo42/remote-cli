@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.insert(0, str(ROOT / "tools"))
 from made_up import Homes          # noqa: E402
+from skin_colors import check_skin_colors  # noqa: E402
 import readme_pictures as pictures  # noqa: E402
 
 PASSWORD = "console-1234"
@@ -65,7 +66,9 @@ def main():
         homes.codex_saved(notes, "019a0000-0000-7000-8000-000000000002", "整理周报", 50)
         model_log = base / "model.jsonl"
         prompt_log = base / "prompts.jsonl"
+        compact_gate = base / "finish-compaction"
         environment = homes.environment(RCLI_PASSWORD=PASSWORD, STANDIN_MODEL_LOG=str(model_log),
+                                        STANDIN_COMPACT_GATE=str(compact_gate),
                                         STANDIN_SAVE_TRANSCRIPT="1", STANDIN_PROMPT_LOG=str(prompt_log))
         (data / "quotas").mkdir()
         (data / "quotas" / "claude.json").write_text(json.dumps({
@@ -101,10 +104,23 @@ def main():
             errors = lambda: value("JSON.stringify(window.__errors)")
 
             # ---- the list: conversations by project, each once; today badges and sidebar filters
-            browser.open(origin + "/console/#p=" + PASSWORD, "document.querySelectorAll('.proj .th-row').length === 3", "the console's list", **WIDE)
+            browser.open(origin + "/console/#p=" + PASSWORD, "!!document.querySelector('.proj')", "the console's projects", **WIDE)
+            # The first scan of the fixture histories can finish after the first 20-second overview poll.
+            deadline = time.monotonic() + 40
+            while value("document.querySelectorAll('.proj .th-row').length") != 3:
+                assert time.monotonic() < deadline, ("initial history scan", value(titles), errors())
+                time.sleep(0.2)
+            until("document.documentElement.dataset.skin === 'pixel' && document.querySelector('.brand-mark')?.naturalWidth === 180", "fresh install theme and logo")
+            assert value("RemoteAiConsoleIdle()") == "home"
             assert sorted(value(titles)) == sorted(["整理周报", "补充单元测试", "结算页金额多一位小数"]), value(titles)
             assert value("document.querySelectorAll('.proj-name').length") == 2
-            assert value("Array.from(document.querySelectorAll('.proj .th-row')).filter(n => n.querySelector('.rec-tag')).map(n => n.querySelector('.th-title').textContent).sort()") == sorted(["补充单元测试", "结算页金额多一位小数"])
+            assert value("document.querySelectorAll('.sidebar .th-row').length") == 3
+            press(".side-filters button", "待处理")
+            until("document.querySelector('.side-empty')?.textContent.includes('没有待处理') && !document.querySelector('.th-row')", "empty attention filter")
+            assert value("RemoteAiConsoleIdle()") == "keep"
+            press(".side-filters button", "待处理")
+            until("document.querySelectorAll('.proj .th-row').length === 3", "toggle off attention filter")
+            assert value("Array.from(document.querySelectorAll('.proj .th-row')).filter(n => n.querySelector('.th-time:is(.is-recent, .is-today)')).map(n => n.querySelector('.th-title').textContent).sort()") == sorted(["补充单元测试", "结算页金额多一位小数"])
             assert value("Array.from(document.querySelectorAll('.proj')).find(n => n.querySelector('.proj-name')?.textContent === 'web-shop')?.querySelector('.proj-today')?.textContent") == "今日 2"
             assert not value("Array.from(document.querySelectorAll('.proj')).find(n => n.querySelector('.proj-name')?.textContent === 'notes')?.querySelector('.proj-today')")
             value("Array.from(document.querySelectorAll('.side-filters .filter-pill')).find(b => b.textContent.startsWith('今日')).click()")
@@ -140,10 +156,44 @@ def main():
             assert home_geom["earlier"] == ["整理周报"], home_geom
             assert home_geom["stripes"] == 0, ("no left accent stripes on rows/cards", home_geom)
             assert value("document.querySelectorAll('.home-hub .hub-tile').length") >= 3, "overview task hub shows teams, schedules and chains"
+            until("!document.querySelector('.home-hub').innerText.includes('读取中')", "loaded workspace counts")
+            check_skin_colors(value, [
+                (".side-nav", "backgroundColor", "panel"),
+                (".nav-item.on", "backgroundColor", "accent-soft"),
+                (".nav-item.on", "color", "accent-ink"),
+                (".resume-thread", "backgroundColor", "panel"),
+                (".resume-info strong", "color", "ink"),
+                (".resume-info span", "color", "muted"),
+                (".resume-go", "color", "accent-ink"),
+            ])
             browser.picture(out / "list.png")
+            # The hover checkbox must never replace the tool badge or move the title.
+            for row in (".home-card", ".home-list-row"):
+                browser.ask("Input.dispatchMouseEvent", type="mouseMoved", x=1, y=1)
+                value(f"document.querySelector('{row}').scrollIntoView({{block:'center'}})")
+                badge = f"""(() => {{
+                    const row = document.querySelector('{row}'), mark = row.querySelector('.tool-mark');
+                    const r = mark.getBoundingClientRect(), style = getComputedStyle(mark);
+                    return [r.x, r.y, r.width, r.height, style.color, style.backgroundColor,
+                            row.querySelector('.hc-title,.hl-title').getBoundingClientRect().x];
+                }})()"""
+                before = value(badge)
+                x, y, width, height = before[:4]
+                assert width and height, before
+                browser.ask("Input.dispatchMouseEvent", type="mouseMoved", x=x+width/2, y=y+height/2)
+                until(f"document.querySelector('{row}').matches(':hover')", "hover overview row")
+                assert value(badge) == before and on_top(row + " .tool-mark"), (row, before, value(badge))
+                assert on_top(row + " .hc-check"), row
+            value("document.querySelector('.resume-thread').scrollIntoView({block:'center'})")
+            assert on_top(".resume-thread")
+            value("window.resumeTitle = document.querySelector('.resume-thread strong').textContent; document.querySelector('.resume-thread').click()")
+            until("document.querySelector('.head-title')?.textContent.includes(resumeTitle)", "resume the displayed conversation")
+            press(".side-nav .nav-item", "总览")
+            until("!!document.querySelector('.home-kpi-strip')", "back from resumed conversation")
             # Multi-select batch mode right in Overview
             press(".home-head-acts button", "多选")
             until("!!document.querySelector('.home-batch-bar')", "overview batch selection bar")
+            assert value("RemoteAiConsoleIdle()") == "keep"
             value("document.querySelectorAll('.home-grid .home-card')[0].click()")
             value("document.querySelectorAll('.home-grid .home-card')[1].click()")
             until("document.querySelector('.batch-count')?.textContent === '已选 2 个对话' && document.querySelectorAll('.home-card.is-picked .hc-check.on').length === 2", "two overview cards selected")
@@ -184,8 +234,32 @@ def main():
             until("!document.querySelector('.ctx-menu')", "the menu closed")
 
             # ---- a saved conversation is gone on with by a message: a chat that runs it, listed once; thought expands without clipping
+            value("""window.reads = [];
+                const fetchRecord = window.fetch;
+                window.fetch = async (path, options) => {
+                    const response = await fetchRecord(path, options);
+                    if (String(path).endsWith('/api/conversation') && options?.body) {
+                        const request = JSON.parse(options.body);
+                        if (request.action === 'read') {
+                            const raw = await response.clone().arrayBuffer(), body = JSON.parse(new TextDecoder().decode(raw));
+                            reads.push({since:request.since, stamp:body.stamp, same:body.same,
+                                        count:body.messages?.length, bytes:raw.byteLength});
+                        }
+                    }
+                    return response;
+                }""")
             value("Array.from(document.querySelectorAll('.proj .th-row')).find(n => n.textContent.includes('结算页')).click()")
             until("document.querySelectorAll('.tl-item').length === 3 && !!document.querySelector('.thought-card')", "its saved messages with thought")
+            assert value("RemoteAiConsoleIdle()") == "keep", "history has no live terminal to restore"
+            value("document.querySelector('[aria-label=快捷命令]').click()")
+            until("!!document.querySelector('.composer-ac-item') && document.querySelector('.composer textarea').value === '/'", "command picker")
+            # openSuggestions restores the slash caret on the next frame, before the next edit.
+            value("new Promise(done => requestAnimationFrame(() => done(true)))")
+            value("document.querySelector('.composer textarea').dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))")
+            value("(b => { b.value = '参考 文件'; b.dispatchEvent(new Event('input',{bubbles:true})); b.setSelectionRange(2,2); })(document.querySelector('.composer textarea'))")
+            value("document.querySelector('[aria-label=引用项目文件]').click()")
+            until("document.querySelector('.composer textarea').value === '参考 @ 文件' && document.querySelector('.composer textarea').selectionStart === 4", "file trigger at the caret")
+            value("(b => { b.value = ''; b.dispatchEvent(new Event('input',{bubbles:true})); })(document.querySelector('.composer textarea'))")
             assert value("""(() => {
               const md = document.querySelector('.msg-assistant .md-root');
               return md?.querySelector('h3')?.textContent === '检查结果' &&
@@ -205,6 +279,12 @@ def main():
             assert "思考步骤 1：" in thought_info["text"] and "思考步骤 20：" in thought_info["text"], thought_info
             assert thought_info["maxHeight"] == "none" and not thought_info["clipped"], thought_info
             assert value("!!document.querySelector('.thought-foot')"), "long thought has bottom collapse button"
+            value("document.dispatchEvent(new Event('visibilitychange'))")
+            until("reads.length >= 2 && reads.at(-1).same", "conditional read of unchanged transcript")
+            assert value("reads[0].stamp && reads.at(-1).since === reads[0].stamp && !reads.at(-1).count && reads.at(-1).bytes < reads[0].bytes")
+            assert value("document.querySelectorAll('.tl-item').length === 3 && !!document.querySelector('.thought-body.is-full')")
+            print("Saved conversation, response bytes for full and conditional reads:", value("[reads[0].bytes, reads.at(-1).bytes]"), flush=True)
+            value("window.fetch = fetchRecord")
             browser.picture(out / "thought.png")
             value("document.querySelector('.thought-foot').click()")
             until("document.querySelector('.thought-head')?.getAttribute('aria-expanded') === 'false' && !document.querySelector('.thought-body')", "collapsed thought")
@@ -222,7 +302,24 @@ def main():
             assert value(titles).count("结算页金额多一位小数") == 1, value(titles)
             chats = [t for t in listed() if t[2] == SAVED]
             assert len(chats) == 1 and chats[0][1] == "chat", chats
+            until("RemoteAiConsoleIdle() === " + q(chats[0][0]), "active chat has a restore target")
+            # With a conversation open, no overview item needs to be selected.
+            check_skin_colors(value, [
+                (".side-nav", "backgroundColor", "panel"),
+                (".side-nav", "borderRightColor", "divider"),
+                (".nav-item:not(.on) .nav-label", "color", "muted"),
+                (".thread-head", "backgroundColor", "chat-bg"),
+            ])
+            original_skin = value("document.documentElement.dataset.skin")
+            value("RemoteCliPaint('paper')")
+            until("!document.getAnimations().some(a => a instanceof CSSTransition)", "paper colours settled")
             browser.picture(out / "chat.png")
+            value("RemoteCliPaint(%s)" % json.dumps(original_skin))
+            assert value("document.querySelectorAll('.sidebar .th-row').length === 3")
+            value("document.querySelector('.side-filters button:nth-child(2)').click()")
+            until("document.querySelector('.side-filters .on')?.textContent === '待处理1' && document.querySelectorAll('.proj .th-row').length === 1", "confirmation filter")
+            assert value(titles) == ["结算页金额多一位小数"]
+            press(".side-filters button", "全部")
             value("""(() => {
               const input = document.querySelector('.composer input[type=file]');
               const transfer = new DataTransfer();
@@ -230,6 +327,7 @@ def main():
               input.files = transfer.files; input.dispatchEvent(new Event('change', {bubbles: true}));
             })()""")
             until("document.querySelector('.pic-chip')?.textContent.includes('会议记录.txt')", "document attached in the desktop composer")
+            until("RemoteAiConsoleIdle() === 'keep'", "retain attached file")
             uploaded, = (shop / ".remote-ai" / "attachments").glob("*-会议记录.txt")
             assert uploaded.read_bytes() == b"sample"
             value("document.querySelector('.pic-chip button').click()")
@@ -271,6 +369,7 @@ def main():
             until("document.querySelectorAll('.pending-list li').length === 2", "removed mistaken pending message")
             value("Array.from(document.querySelectorAll('.proj .th-row')).find(n=>n.textContent.includes('补充单元测试')).click()")
             until("document.querySelector('.head-title')?.textContent === '补充单元测试' && !document.querySelector('.pending-panel')", "another conversation has its own status")
+            assert value("RemoteAiConsoleIdle()") == "busy", "a queue in another thread must keep running"
             value("Array.from(document.querySelectorAll('.proj .th-row')).find(n=>n.textContent.includes('结算页')).click()")
             until("document.querySelectorAll('.pending-list li').length === 2 && document.querySelector('.pending-panel')?.textContent.includes('随后检查第二项') && document.querySelector('.pending-panel')?.textContent.includes('顺便核对第三项') && !!document.querySelector('[role=timer]')", "pending batch and timer restored")
             browser.picture(out / "pending.png")
@@ -290,6 +389,7 @@ def main():
             until("!!document.querySelector('.pending-group.is-paused') && Array.from(document.querySelectorAll('.tl-item')).some(n => n.textContent.includes('先改这个紧急项'))", "stopped and ran new instruction while pausing old queue")
             press(".ask-card button", "允许")
             until("document.querySelector('.run-status')?.textContent === '等待消息' && !document.querySelector('[role=timer]')", "finished emergency instruction")
+            assert value("RemoteAiConsoleIdle()") == "keep", "paused messages survive tray close"
             press(".pending-group.is-paused button", "清空")
             until("!document.querySelector('.pending-panel')", "cleared paused queue")
 
@@ -330,7 +430,13 @@ def main():
             value("document.querySelector('.tool-switch-pop .tsp-row[data-model=\"\"]').click()")
             until("!document.querySelector('.tool-switch-pop') && document.querySelector('.switch-banner')?.textContent.includes('Codex')", "staged in-place switch banner")
             compose("继续核对优惠券边界")
+            until("document.querySelector('.run-status [role=status]')?.textContent === '正在压缩上下文' && document.querySelector('.head-state')?.textContent.includes('正在压缩上下文')", "Codex compacting before echo")
+            timer = "document.querySelector('.run-status [role=timer]').textContent"
+            until(timer + " !== " + q(value(timer)), "compaction clock advances")
+            browser.picture(out / "chat-compacting.png")
+            compact_gate.touch()
             until("!!document.querySelector('.timeline-switch') && !!document.querySelector('.ask-card')", "Codex took over in-place with switch divider")
+            assert "压缩" not in value("document.querySelector('.run-status').textContent")
             assert "以下由 Codex 继续" in value("document.querySelector('.timeline-switch').textContent")
             user_bubbles = value("Array.from(document.querySelectorAll('.msg-user .msg-bubble')).map(n => n.textContent)")
             assert "继续核对优惠券边界" in user_bubbles and not any("【对话交接】" in b for b in user_bubbles), user_bubbles
@@ -398,6 +504,13 @@ def main():
             press(".cselect-menu .cselect-item-label", "notes")
             assert value("document.querySelector('.new-field .cselect-val').textContent") == "notes"
             browser.picture(out / "new.png")
+            press(".new-field .seg button", "多个 AI 协作")
+            press(".team-mode-bar button", "会审")
+            until("document.querySelector('.team-plan')?.innerText.includes('只读审查')", "panel reviewer selection")
+            press(".team-row .seg button", "5 轮")
+            until("document.querySelector('.team-row .seg .on')?.innerText === '5 轮'", "panel rounds")
+            browser.picture(out / "panel.png")
+            press(".new-field .seg button", "一个 AI")
 
             # ---- a file's changes and file explorer recency/git badges, sort, filter, direct diff, and per-thread file memory
             value("Array.from(document.querySelectorAll('.proj .th-row')).find(n => n.textContent.includes('结算页')).click()")
@@ -507,6 +620,44 @@ def main():
             until("getComputedStyle(document.querySelector('.col-side')).display === 'none' && !!document.querySelector('.thread-head')", "the conversation, narrow")
             assert value("document.documentElement.scrollWidth <= innerWidth"), "nothing wider than the window"
             browser.picture(out / "narrow.png")
+            assert errors() == "[]", errors()
+
+            # An empty Claude chat has an ID but no transcript until its first message.
+            browser.ask("Emulation.setDeviceMetricsOverride", **WIDE)
+            until("getComputedStyle(document.querySelector('.col-side')).display !== 'none'", "desktop sidebar visible again")
+            value("document.querySelector('.new-btn').click()")
+            until("!!document.querySelector('.new-page')", "new empty chat form")
+            press(".new-page button", "开始")
+            until("document.querySelector('.run-status')?.textContent === '等待消息' && document.querySelector('.tool-switch-btn')?.textContent.includes('Claude')", "empty Claude chat ready")
+            original, = listed()
+            assert original[2], original
+            until("""(() => {
+              const button = document.querySelector('.composer .tool-switch-btn');
+              if (button?.getAttribute('aria-expanded') === 'false') button.click();
+              return !!document.querySelector('.tool-switch-pop .tsp-row[data-model="sonnet"]');
+            })()""", "empty chat model choices")
+            value("(b => { b.value = '首条消息草稿'; b.dispatchEvent(new Event('input', {bubbles:true})); })(document.querySelector('.composer textarea'))")
+            value("document.querySelector('.tool-switch-pop .tsp-row[data-model=\"sonnet\"]').click()")
+            until("fetch('../api/terminal').then(r => r.json()).then(j => j.terminals.some(t => t.id !== %s && t.session && t.state === 'running' && t.model === 'sonnet'))" % q(original[0]),
+                  "computer opened the empty conversation on Sonnet")
+            until("!document.querySelector('.tool-switch-pop') && document.querySelector('.tool-switch-btn')?.textContent.includes('Sonnet') && document.querySelector('.composer textarea')?.value === '首条消息草稿'", "console follows the new model and keeps the draft")
+            desktop_chat, = listed()
+            assert desktop_chat[0] != original[0] and desktop_chat[2] != original[2], (original, desktop_chat)
+            browser.picture(out / "empty-model-console.png")
+            assert errors() == "[]", errors()
+
+            browser.open(origin + "/chat/?id=" + desktop_chat[0], "document.getElementById('params-btn')?.hidden === false", "empty chat on phone",
+                         width=390, height=844, deviceScaleFactor=1, mobile=True)
+            until("document.getElementById('standing')?.textContent === '等你的消息'", "phone chat ready")
+            value("(b => { b.value = '手机首条消息草稿'; b.dispatchEvent(new Event('input')); })(document.getElementById('box'))")
+            value("document.getElementById('params-btn').click()")
+            press("dialog.rs[open] .rs-row", "工具默认")
+            until("new URLSearchParams(location.search).get('id') !== %s && document.getElementById('box')?.value === '手机首条消息草稿'" % q(desktop_chat[0]),
+                  "phone follows the new model and keeps the draft")
+            assert value("document.documentElement.scrollWidth <= innerWidth")
+            browser.picture(out / "empty-model-phone.png")
+            value("document.getElementById('write').requestSubmit()")
+            until("document.querySelector('.user:not(.going)')?.textContent.includes('手机首条消息草稿')", "first message reaches the switched chat")
             assert errors() == "[]", errors()
         finally:
             if browser:

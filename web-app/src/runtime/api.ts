@@ -186,10 +186,11 @@ export async function workAction<T = any>(action: string, more: Record<string, u
   });
 }
 
-export async function readConversation(tool: string, session: string, dir: string, folder: string): Promise<any> {
+export async function readConversation(tool: string, session: string, dir: string, folder: string, since: string, signal: AbortSignal): Promise<any> {
   return requestJson('/api/conversation', {
     method: 'POST',
-    body: JSON.stringify({ id: opId(), action: 'read', tool, session, dir, folder }),
+    signal,
+    body: JSON.stringify({ id: opId(), action: 'read', tool, session, dir, folder, since: since || undefined }),
   });
 }
 
@@ -214,10 +215,10 @@ export async function fetchRoutesInfo(): Promise<{ environment_id: string; route
   });
 }
 
-export async function fetchTeamModels(): Promise<Record<string, ToolModelOption[]>> {
+export async function fetchTeamModels(refresh = false): Promise<Record<string, ToolModelOption[]>> {
   const raw = await requestJson<any>('/api/work', {
     method: 'POST',
-    body: JSON.stringify({ id: opId(), action: 'team_models' }),
+    body: JSON.stringify({ id: opId(), action: 'team_models', ...(refresh ? { refresh: true } : {}) }),
   });
   const out: Record<string, ToolModelOption[]> = {};
   const map = raw?.tools || raw?.models || raw || {};
@@ -232,6 +233,8 @@ export async function fetchTeamModels(): Promise<Record<string, ToolModelOption[
               id: m.id || m.model || m.name || '',
               label: m.label || m.name || m.id || '',
               efforts: Array.isArray(m.efforts) ? m.efforts : undefined,
+              defaultEffort: typeof m.default_effort === 'string' ? m.default_effort : undefined,
+              isDefault: m.is_default === true,
             },
       );
     }
@@ -354,23 +357,15 @@ export async function findProjectFiles(dir: string, query: string, limit = 24): 
 
 export async function fetchThreadHistoryWindow(
   terminalId: string,
+  beforeSeq: number,
   limit = 60,
-  beforeSeq = 0,
-): Promise<{ chunks: ChatChunk[]; hasMoreBefore: boolean; oldestSeq: number; newestSeq: number } | null> {
+) {
   const res = await getConsoleRpcHub(API_BASE).tryCall<{
-    chunks?: ChatChunk[];
-    hasMore?: boolean;
-    hasMoreBefore?: boolean;
-    oldestSeq?: number;
-    newestSeq?: number;
-  }>('thread.history', { terminal: terminalId, limit, anchor: beforeSeq || undefined, detach: beforeSeq > 0 }, 12_000);
-  if (!res) return null;
-  return {
-    chunks: Array.isArray(res.chunks) ? res.chunks : [],
-    hasMoreBefore: Boolean(res.hasMoreBefore ?? res.hasMore),
-    oldestSeq: Number(res.oldestSeq) || 0,
-    newestSeq: Number(res.newestSeq) || 0,
-  };
+    items: ChatChunk[];
+    has_more: boolean;
+  }>('thread.history', { terminal: terminalId, limit, beforeSeq }, 12_000);
+  if (!Array.isArray(res?.items)) throw new Error('暂时无法读取更早的对话记录');
+  return res;
 }
 
 export async function gitCommit(dir: string, message: string, files?: string[], worktree = ''): Promise<any> {

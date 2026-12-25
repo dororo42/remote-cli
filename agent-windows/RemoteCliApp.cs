@@ -26,7 +26,7 @@ namespace RemoteCli {
 /// The program on the computer: a small window and a tray icon around the relay, the optional tunnel and the
 /// terminal agent. Everything it starts ends when it exits.
 public sealed partial class App : Form {
-    internal const string Version = "2.0.3";
+    internal const string Version = "2.4.3";
     // cloudflared pinned to one release, checked against the sha256 Cloudflare publishes
     // for the artifact (the digest field of the release API, cross-checked 2026-10-12).
     const string TunnelDownload = "https://github.com/cloudflare/cloudflared/releases/download/2026.10.0/cloudflared-windows-amd64.exe";
@@ -95,6 +95,7 @@ public sealed partial class App : Form {
     static string ComputerName = Environment.MachineName;
     readonly NotifyIcon tray = new NotifyIcon();
     DesktopConsole desktopConsole;
+    int consoleOpenRequest;
     bool consoleAutoOpened;
     bool startHidden, autoShowConsoleOnStart, runtimeStarted;
     bool quitting, hinted, updating;
@@ -114,10 +115,15 @@ public sealed partial class App : Form {
     void LoadSettings() {
         Directory.CreateDirectory(dataDir);
         try { config = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(ConfigFile, Encoding.UTF8)); } catch { config = null; }
+        bool canMigrate = config != null || !File.Exists(ConfigFile);
         if (config == null) config = new Dictionary<string, object>();
         foreach (var item in new Dictionary<string, object> { { "Mode", "lan" }, { "Port", 8722 }, { "Server", "" }, { "OwnServer", "" }, { "RemoteEnabled", true },
-            { "RemoteMaxMode", "full" }, { "TunnelProtocol", "auto" }, { "AutoUpdate", false }, { "UpdateChannel", "release" }, { "RemoteDirs", new object[0] }, { "UpdateCheckUtc", "" }, { "Relay", "" }, { "Skin", Theme.Default }, { "Reach", "" }, { "ReachHeard", new object[0] }, { "ReachWait", 0 }, { "ReachAsk", true }, { "ToolInstallSuggested", "" }, { "ConsoleBounds", "" } })
+            { "RemoteMaxMode", "full" }, { "TunnelProtocol", "auto" }, { "AutoUpdate", false }, { "UpdateChannel", "release" }, { "RemoteDirs", new object[0] }, { "UpdateCheckUtc", "" }, { "Relay", "" }, { "Skin", "pixel" }, { "Reach", "" }, { "ReachHeard", new object[0] }, { "ReachWait", 0 }, { "ReachAsk", true }, { "ToolInstallSuggested", "" }, { "ConsoleBounds", "" } })
             if (!config.ContainsKey(item.Key) || config[item.Key] == null) config[item.Key] = item.Value;
+        if (canMigrate && !config.ContainsKey("PixelThemeApplied")) {
+            config["Skin"] = "pixel";
+            Keep("PixelThemeApplied", true);
+        }
         if (Array.IndexOf(new[] { "lan", "cloud", "own", "public" }, Mode) < 0) config["Mode"] = "lan";
         try { password = Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(PasswordFile), null, DataProtectionScope.CurrentUser)); } catch { password = ""; }
         if (password.Length == 0) SetPassword(NewPassword());
@@ -944,6 +950,7 @@ public sealed partial class App : Form {
             return;
         }
         var console = EnsureDesktopConsoleVisible();
+        int request = ++consoleOpenRequest;
         if (origin.Length == 0 || secret.Length == 0) {
             console.SetStatusText("正在启动本机服务，稍后自动进入总控台…");
             return;
@@ -953,12 +960,13 @@ public sealed partial class App : Form {
                 string token = Convert.ToString(Ask(origin + "/api/login", new Dictionary<string, object> { { "password", secret } }, "")["token"]);
                 string ticket = Convert.ToString(Ask(origin + "/api/ticket", new Dictionary<string, object>(), token)["ticket"]);
                 BeginInvoke(new Action(() => {
-                    if (quitting) return;
-                    EnsureDesktopConsoleVisible().NavigateTo(origin, ticket, openId, tab, Convert.ToString(config["Skin"]));
+                    if (quitting || request != consoleOpenRequest || console.IsDisposed || !console.Visible) return;
+                    console.NavigateTo(origin, ticket, openId, tab, Convert.ToString(config["Skin"]));
                 }));
             } catch (Exception error) {
                 BeginInvoke(new Action(() => {
-                    if (desktopConsole != null && !desktopConsole.IsDisposed) desktopConsole.SetStatusText("桌面总控台没有打开：" + error.Message);
+                    if (quitting || request != consoleOpenRequest || console.IsDisposed || !console.Visible) return;
+                    console.SetStatusText("桌面总控台没有打开：" + error.Message);
                     Toast("桌面总控台没有打开：" + error.Message);
                 }));
             }

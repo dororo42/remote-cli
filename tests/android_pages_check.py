@@ -21,8 +21,13 @@ def main():
         for name in entries:
             assert apk.read('assets/web/' + name) == (root / 'web' / name).read_bytes(), name
         assert b'pond:' in apk.read('assets/web/terminal/skins.js')
+        assert b'pixel:' in apk.read('assets/web/terminal/skins.js')
+        for name in ('village-day.webp', 'station-cats.webp'):
+            assert entries['themes/assets/' + name] == 'image/webp'
+        assert entries['themes/assets/station-ui.woff2'] == 'font/woff2'
+        assert entries['themes/pixel.css'] == 'text/css'
         assert b'Copyright (c) 2026 stqfdyr' in apk.read('assets/web/themes/vendor/ascii-pond/LICENSE')
-        for name in ('conversation.js', 'terminal/index.html', 'chat/index.html', 'files/index.html', 'computer/index.html', 'themes/pond.js', 'themes/pond.css'):
+        for name in ('conversation.js', 'terminal/index.html', 'chat/index.html', 'chat/find.js', 'files/index.html', 'computer/index.html', 'themes/pond.js', 'themes/pond.css'):
             assert name in entries, name
         for name in ('themes/assets/koi-amber.png', 'themes/assets/koi-pearl.png'):
             assert entries[name] == 'image/png', name

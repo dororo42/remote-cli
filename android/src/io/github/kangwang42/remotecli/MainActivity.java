@@ -68,10 +68,10 @@ public final class MainActivity extends Activity {
         return night ? "night" : "paper";
     }
     /** The app's own screens use the app's skin, whatever the page shown last looked like. */
-    private void repaint() { kit.palette(Kit.shade(resolveSkin(prefs.getString("look-skin", "paper")))); }
+    private void repaint() { kit.palette(Kit.shade(resolveSkin(prefs.getString("look-skin", "pixel")))); }
     /** The look: one skin for the app (workbench and lists), and for the terminal either the same or one of its own. */
     void look() {
-        final String app = prefs.getString("look-skin", "paper"), terminal = prefs.getString("look-termskin", "");
+        final String app = prefs.getString("look-skin", "pixel"), terminal = prefs.getString("look-termskin", "");
         String appShown = "auto".equals(app) ? "跟随系统" : Kit.title(app);
         String termShown = terminal.isEmpty() ? "跟随 App" : "auto".equals(terminal) ? "跟随系统" : Kit.title(terminal);
         kit.sheet("外观", "对所有电脑生效。", new String[]{"App 外观", "终端外观"},
@@ -125,6 +125,7 @@ public final class MainActivity extends Activity {
     private String screen = "";                 // one of the tabs ("home", "projects", "together", "me"), "add", "scan" or "web"
     private final Runnable watch = this::checkConnection;
     private boolean foreground;
+    private volatile long usedAt;          // when the phone was last touched, for what a page may only do then
     private String currentOrigin = "", currentComputerUrl = "";
     private String movedFrom = "", movedTo = "";       // a computer that is turning to another line: where it was, and where its page was sent
     private ConnectionHealth connectionHealth = new ConnectionHealth();
@@ -201,10 +202,8 @@ public final class MainActivity extends Activity {
                 if (!Tabs.has(screen) || message == null) android.widget.Toast.makeText(MainActivity.this, text, android.widget.Toast.LENGTH_LONG).show(); else { message.setTextColor(kit.MUTED); message.setText(text); }
             }
         });
-        // Earlier versions took the skin from the page shown last; that one becomes the app's.
-        if (!prefs.contains("look-skin")) {
-            String seen = prefs.contains("shade") ? Kit.name(prefs.getInt("shade", 0)) : "";
-            prefs.edit().putString("look-skin", seen.isEmpty() ? "paper" : seen).apply();
+        if (!prefs.getBoolean("pixel-theme-applied", false)) {
+            prefs.edit().putString("look-skin", "pixel").putBoolean("pixel-theme-applied", true).apply();
         }
         kit = new Kit(this);
         bench = new Workbench(this, kit);
@@ -621,7 +620,7 @@ public final class MainActivity extends Activity {
         return watching() && allowed ? "已开启" : allowed ? "未开启" : "需授权";
     }
     String appearanceName() {
-        String chosen = prefs.getString("look-skin", "paper");
+        String chosen = prefs.getString("look-skin", "pixel");
         return "auto".equals(chosen) ? "跟随系统" : Kit.title(chosen);
     }
     void toggleWatch() {
@@ -990,7 +989,7 @@ public final class MainActivity extends Activity {
      * itself in another skin, it is loaded once more.
      */
     private String lookScript(boolean terminal, boolean drawn) {
-        String own = prefs.getString("look-termskin", ""), skin = terminal && !own.isEmpty() ? own : prefs.getString("look-skin", "paper");
+        String own = prefs.getString("look-termskin", ""), skin = terminal && !own.isEmpty() ? own : prefs.getString("look-skin", "pixel");
         String grantsJson = ShellGrants.descriptorJson(versionName(), "apk-v2", new Bridge().canDictate(), watching());
         StringBuilder script = new StringBuilder("(function(){try{window.RemoteCliShellDescriptor=Object.freeze(").append(grantsJson).append(");var s=localStorage,was=s.getItem('rcli-skin')||'night';");
         for (String key : new String[]{"skin", "text", "font", "spacing", "cursor", "renderer"}) {
@@ -1005,6 +1004,8 @@ public final class MainActivity extends Activity {
     private static final java.util.List<String> LOOK = java.util.Arrays.asList("skin", "termskin", "text", "font", "spacing", "cursor", "renderer", "readfont", "readsize", "readline", "newtool");
     private final Saver saver = new Saver(this);
     private final FilePicker filePicker = new FilePicker(this);
+    @Override public void onUserInteraction() { super.onUserInteraction(); usedAt = android.os.SystemClock.elapsedRealtime(); }
+
     private final class Bridge {
         @JavascriptInterface public boolean canUploadFiles() { return true; }
         /** Declarative shell capability descriptor JSON (`grants`). */
@@ -1024,6 +1025,19 @@ public final class MainActivity extends Activity {
                 : "confirm".equals(kind) && Build.VERSION.SDK_INT >= 23 ? HapticFeedbackConstants.CONTEXT_CLICK
                 : HapticFeedbackConstants.CLOCK_TICK;
             runOnUiThread(() -> { if (web != null && "web".equals(screen)) web.performHapticFeedback(code); });
+        }
+        /** Puts text on the phone's clipboard, soon after a touch or key only: a page shown but not used cannot change it. */
+        @JavascriptInterface public boolean copy(String text) {
+            if (text == null || text.isEmpty() || text.length() > ShellGrants.CLIPBOARD_CHARS) return false;
+            if (!foreground || android.os.SystemClock.elapsedRealtime() - usedAt > ShellGrants.CLIPBOARD_AFTER_USE_MS) return false;
+            java.util.concurrent.FutureTask<Boolean> put = new java.util.concurrent.FutureTask<>(() -> {
+                android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (clipboard == null) return false;
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Remote AI", text));
+                return true;
+            });
+            runOnUiThread(put);
+            try { return put.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception refused) { return false; }
         }
         /** Opens an http(s) link tapped in the terminal in the phone's browser. */
         @JavascriptInterface public void openUrl(String url) {

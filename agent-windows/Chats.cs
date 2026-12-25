@@ -84,9 +84,10 @@ public abstract class Chat : IRunning {
     public string Folder { get; private set; }
     /// The conversation's id in its tool, once it is known.
     public string Session { get; protected set; }
+    public bool IsEmpty { get; private set; }
     /// starting, busy (at work), idle, confirm (it asks), ended.
     public string Status { get; private set; }
-    /// Sub-mode while Status == "busy": "monitoring" when the lead turn ended and only background tasks run, else "".
+    /// Sub-mode while busy: "monitoring" for background tasks, "compacting" for Codex context compression.
     public string WorkingMode { get; protected set; }
     /// Outcome of the most recently completed turn: "done", "stopped", "failed", or "" before any turn ended.
     public string LastOutcome { get; private set; }
@@ -96,6 +97,15 @@ public abstract class Chat : IRunning {
     public string LastError { get; private set; }
     /// What it asks now, for the lists: its words, or "" when it asks nothing.
     public string Asking { get { lock (gate) return asks.Count == 0 ? "" : asks.Values.First().Text; } }
+    public object QuickApproval {
+        get {
+            lock (gate) {
+                var first = asks.Values.FirstOrDefault();
+                if (first == null || first.Choices.Count != 0 || first.HighRisk || first.Text.Length > 160) return null;
+                return new { id = first.Id, text = first.Text };
+            }
+        }
+    }
 
     public int Id { get { try { return process.Id; } catch { return 0; } } }
     public bool Closed { get; private set; }
@@ -105,6 +115,7 @@ public abstract class Chat : IRunning {
     public int Rows { get { return 24; } }
 
     protected sealed class Asked {
+        public bool HighRisk;
         public string Id, Text; public object Request; public string Kind = ""; public bool Always;
         public List<string> Choices = new List<string>();
         public Action<string> OnReply;
@@ -134,6 +145,7 @@ public abstract class Chat : IRunning {
         chat.mcp = mcp;
         chat.model = model;
         chat.effort = effort;
+        chat.IsEmpty = !resume;
         try { chat.Begin(launcher, session ?? "", resume, mode ?? ""); }
         catch { chat.Dispose(); throw; }
         return chat;
@@ -209,7 +221,11 @@ public abstract class Chat : IRunning {
     protected abstract void Begin(string launcher, string session, bool resume, string mode);
     /// Hands what was written on the phone to the conversation: at once when it waits, else as soon as the tool takes
     /// it while it works. `id` is the phone's number for it, given back with the message once the tool has it.
-    public abstract void Say(string text, string id, IList<Attachment> attachments = null);
+    public void Say(string text, string id, IList<Attachment> attachments = null) {
+        IsEmpty = false;
+        SayCore(text, id, attachments);
+    }
+    protected abstract void SayCore(string text, string id, IList<Attachment> attachments);
     /// Stops what it is at now. The conversation stays, and is told the next thing as before.
     public abstract void Stop();
     /// Answers what it asks: allow, always (allow, and from now on the same without asking), deny; or, where it
@@ -519,6 +535,7 @@ public abstract class Chat : IRunning {
             if (always) options.Add(new Dictionary<string, object> { { "id", "always" }, { "label", "总是允许" } });
         }
         options.Add(new Dictionary<string, object> { { "id", "deny" }, { "label", choices != null && choices.Count > 0 ? "不回答" : "拒绝" } });
+        asked.HighRisk = detail.Risk == "high";
         asks[asked.Id] = asked;
         var ev = new Dictionary<string, object> { { "t", "ask" }, { "id", asked.Id }, { "kind", kind }, { "title", title }, { "text", Cut(body, 4000) }, { "options", options } };
         if (detail.Risk == "high") {
@@ -600,7 +617,7 @@ public sealed class ClaudeChat : Chat {
         Send(new Dictionary<string, object> { { "type", "control_request" }, { "request_id", "init-" + (++requests) }, { "request", new Dictionary<string, object> { { "subtype", "initialize" } } } });
         lock (gate) State("idle");
     }
-    public override void Say(string text, string id, IList<Attachment> attachments = null) {
+    protected override void SayCore(string text, string id, IList<Attachment> attachments) {
         string shown = Attachments.WithText(text, attachments);
         lock (gate) {
             if (Closed || Status == "ended") throw new InvalidOperationException("对话已结束");
@@ -972,8 +989,9 @@ public sealed class CodexChat : JsonRpcChat {
         if (!resume) session = "";
         if (session.Length > 0 && !SessionLocks.IsUuid(session)) throw new ArgumentException("对话编号无效");
         string codexArgs = Arguments(mcp);
+        string codexStamp = CodexModels.ConfigFingerprint(CodexSessions.Home);
         // Reuse a shared `codex app-server` when no per-conversation MCP override is attached.
-        if (mcp == null && TryAcquireSharedServer(SharedServerPool.MakeKey("codex", launcher, codexArgs), () => SharedRpcServer.Spawn(SharedServerPool.MakeKey("codex", launcher, codexArgs), launcher, codexArgs, Folder, false))) {
+        if (mcp == null && TryAcquireSharedServer(SharedServerPool.MakeKey("codex", launcher, codexArgs, codexStamp), () => SharedRpcServer.Spawn(SharedServerPool.MakeKey("codex", launcher, codexArgs, codexStamp), launcher, codexArgs, Folder, false))) {
             // Shared server already speaks JSON-RPC over stdio; proceed straight to session handshake.
         } else {
             Run(launcher, codexArgs);
@@ -987,15 +1005,7 @@ public sealed class CodexChat : JsonRpcChat {
             if (At(initAnswer, "error") != null) { Unopened("Codex 初始化失败：" + Text(At(initAnswer, "error"), "message"), early.Count > 0); return; }
             Notify("initialized", new Dictionary<string, object>());
             if (listing) {
-                // the models it lists, without a conversation (hidden ones are left out, as its own pickers do)
-                Call("model/list", new Dictionary<string, object>(), answer => Offer(Many(At(answer, "result"), "data").Where(one => !(At(one, "hidden") is bool && (bool)At(one, "hidden")))
-                    .Select(one => new Models.Choice {
-                        Id = Text(one, "id").Length > 0 ? Text(one, "id") : Text(one, "model"),
-                        Label = Text(one, "displayName"),
-                        Efforts = Many(one, "supportedReasoningEfforts").Select(e => Text(e, "reasoningEffort")).Where(e => e.Length > 0).ToArray(),
-                        DefaultEffort = Text(one, "defaultReasoningEffort"),
-                        IsDefault = true.Equals(At(one, "isDefault"))
-                    })));
+                ListCodexModels();
                 return;
             }
             Call(session.Length > 0 ? "thread/resume" : "thread/start", given, answer => {
@@ -1011,6 +1021,62 @@ public sealed class CodexChat : JsonRpcChat {
                 }
             });
         });
+    }
+    void ListCodexModels() {
+        var collected = new List<Models.Choice>();
+        Dictionary<string, object> config = null;
+        bool configDone = false, modelsDone = false, finished = false;
+        Action<bool> tryFinish = force => {
+            Models.Choice[] snapshot;
+            Dictionary<string, object> cfg;
+            lock (gate) {
+                if (finished || !modelsDone || (!configDone && !force)) return;
+                finished = true;
+                snapshot = collected.ToArray();
+                cfg = config;
+            }
+            Task.Run(() => Offer(CodexModels.Resolve(snapshot, cfg)));
+        };
+        Call("config/read", new Dictionary<string, object> { { "includeLayers", false } }, answer => {
+            lock (gate) {
+                config = At(At(answer, "result"), "config") as Dictionary<string, object>;
+                configDone = true;
+            }
+            tryFinish(false);
+        });
+        Action<string, int> fetchPage = null;
+        fetchPage = (cursor, page) => {
+            var req = new Dictionary<string, object>();
+            if (!String.IsNullOrEmpty(cursor)) req["cursor"] = cursor;
+            Call("model/list", req, answer => {
+                var result = At(answer, "result");
+                var items = Many(result, "data").Where(one => !(At(one, "hidden") is bool && (bool)At(one, "hidden")))
+                    .Select(one => new Models.Choice {
+                        Id = Text(one, "id").Length > 0 ? Text(one, "id") : Text(one, "model"),
+                        Label = Text(one, "displayName"),
+                        Efforts = Many(one, "supportedReasoningEfforts").Select(e => Text(e, "reasoningEffort")).Where(e => e.Length > 0).ToArray(),
+                        DefaultEffort = Text(one, "defaultReasoningEffort"),
+                        IsDefault = true.Equals(At(one, "isDefault"))
+                    }).ToArray();
+                string nextCursor = Text(result, "nextCursor");
+                bool more = nextCursor.Length > 0 && nextCursor != cursor && page < 10;
+                bool needGrace = false;
+                lock (gate) {
+                    collected.AddRange(items);
+                    if (!more) {
+                        modelsDone = true;
+                        needGrace = !configDone;
+                    }
+                }
+                if (more) {
+                    fetchPage(nextCursor, page + 1);
+                } else {
+                    tryFinish(false);
+                    if (needGrace) Task.Delay(1500).ContinueWith(_ => tryFinish(true));
+                }
+            });
+        };
+        fetchPage("", 1);
     }
     void StartBatch(Early[] batch) {
         if (batch == null || batch.Length == 0) return;
@@ -1033,7 +1099,7 @@ public sealed class CodexChat : JsonRpcChat {
         string shown = Attachments.WithText(text, attachments);
         return new List<object> { new Dictionary<string, object> { { "type", "text" }, { "text", shown }, { "text_elements", new object[0] } } };
     }
-    public override void Say(string text, string id, IList<Attachment> attachments = null) {
+    protected override void SayCore(string text, string id, IList<Attachment> attachments) {
         lock (gate) {
             if (Closed || Status == "ended") throw new InvalidOperationException("对话已结束");
             if (Session.Length == 0) { early.Add(new Early { Text = text, Id = id ?? "", Attachments = attachments }); State("busy"); return; }
@@ -1120,7 +1186,10 @@ public sealed class CodexChat : JsonRpcChat {
     }
     void Started(object item) {
         string type = Text(item, "type"), id = Text(item, "id");
-        if (type == "userMessage") {
+        if (type == "contextCompaction") {
+            if (Status == "busy") State("busy", "compacting");
+        }
+        else if (type == "userMessage") {
             string text = String.Join("\n", Many(item, "content").Where(one => Text(one, "type") == "text").Select(one => Text(one, "text")));
             var more = new Dictionary<string, object>();
             if (Text(item, "clientId").Length > 0) more["op"] = Text(item, "clientId");
@@ -1156,7 +1225,10 @@ public sealed class CodexChat : JsonRpcChat {
     }
     void Completed(object item) {
         string type = Text(item, "type"), id = Text(item, "id");
-        if (type == "commandExecution") {
+        if (type == "contextCompaction") {
+            if (WorkingMode == "compacting") State("busy");
+        }
+        else if (type == "commandExecution") {
             object code = At(item, "exitCode"); string status = Text(item, "status");
             string back = Text(item, "aggregatedOutput");
             bool ok = status == "completed" && (code == null || Convert.ToString(code) == "0");

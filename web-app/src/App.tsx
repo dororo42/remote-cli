@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import * as act from './runtime/actions';
 import { bootstrapAuthFromHash, checkSession, fetchOverview, loginWithPassword, markTerminalsSeen, postDesktopMessage, terminalOp } from './runtime/api';
 import { chatOutbox } from './runtime/chatOutbox';
 import { normalizeMs } from './runtime/time';
+import { isEditing, modalOpen, useModal } from './runtime/useModal';
 import {
   buildThreads,
   canArchive,
@@ -49,12 +50,14 @@ type Center =
   | { kind: 'diff'; target: DiffTarget }
   | { kind: 'file'; target: FilePreviewTarget };
 
-const SKINS = new Set(['auto', 'paper', 'dawn', 'night', 'slate', 'pine', 'dusk', 'pond']);
+const SKINS = new Set(['auto', 'paper', 'dawn', 'night', 'slate', 'pine', 'dusk', 'pond', 'pixel']);
 
 export function App() {
   const [signedIn, setSignedIn] = useState<boolean | null>(null);
   const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+  const loginPending = useRef(false);
 
   const [device, setDevice] = useState<DeviceInfo | null>(null);
   const [terminals, setTerminals] = useState<TerminalEntry[]>([]);
@@ -83,7 +86,9 @@ export function App() {
   const [endConfirm, setEndConfirm] = useState<{ title: string; threads: Thread[]; skipped: number } | null>(null);
   const [endingBatch, setEndingBatch] = useState(false);
 
-  const [inspector, setInspector] = useState(() => window.innerWidth >= 1180);
+  const [docked, setDocked] = useState(() => window.innerWidth >= 1180);
+  const [compact, setCompact] = useState(() => window.innerWidth < 1100);
+  const [drawer, setDrawer] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('changes');
   const [browse, setBrowse] = useState('');
   const [termOpen, setTermOpen] = useState(false);
@@ -162,6 +167,14 @@ export function App() {
             setDevice(snap.device);
             setTerminals(snap.terminals || []);
             setRecords(snap.sessions || []);
+            if (snap.device.online) {
+              const supported = snap.device.features || [];
+              setHomeView((v) => {
+                if (v === 'schedules' && !supported.includes('work')) return supported.includes('chains') ? 'chains' : 'all';
+                if (v === 'chains' && !supported.includes('chains')) return supported.includes('work') ? 'schedules' : 'all';
+                return v;
+              });
+            }
           }
         } catch (err: any) {
           if (!alive) return;
@@ -201,9 +214,9 @@ export function App() {
   const features = device?.features || [];
 
   const findThread = (key: string, terminal: string): Thread | null =>
-    model.byKey.get(key) || (terminal ? [...model.byKey.values()].find((t) => t.terminal?.id === terminal) || null : null);
+    model.byKey.get(key) || model.byTerminal.get(terminal) || null;
   const current = center.kind === 'thread' ? findThread(sel.key, sel.terminal) : null;
-  const splitThread = split && current ? model.byKey.get(split) || null : null;
+  const splitThread = split && current ? findThread(split, split.startsWith('t:') ? split.slice(2) : '') : null;
 
   // a conversation that got its name (or moved to another terminal) is followed under its new key
   useEffect(() => {
@@ -237,6 +250,34 @@ export function App() {
     (center.kind === 'diff' ? center.target.project : '') ||
     device?.workspaces?.[0] ||
     '';
+
+  // A desktop preference must not open a modal on top of the chat when the window shrinks.
+  useEffect(() => {
+    const media = matchMedia('(max-width: 1099px)');
+    const update = () => {
+      setCompact(media.matches);
+      setDrawer(false);
+    };
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+  const inspector = compact ? drawer : docked && (!!browse || !['home', 'new', 'board'].includes(center.kind));
+  const closeInspector = () => {
+    if (compact) setDrawer(false);
+    else setDocked(false);
+    setBrowse('');
+  };
+  const showInspector = (tab: InspectorTab, workspace = '') => {
+    setBrowse(workspace);
+    setInspectorTab(tab);
+    if (compact) setDrawer(true);
+    else setDocked(true);
+  };
+  const toggleInspector = () => {
+    if (inspector) closeInspector();
+    else showInspector(inspectorTab, current ? '' : project);
+  };
+  const inspectorPanel = useModal(closeInspector, !!signedIn && compact && drawer);
 
   // ---- seen
   const markSeen = useCallback(
@@ -347,33 +388,39 @@ export function App() {
   };
 
   const goHome = () => {
+    setBrowse('');
     setHomeView('all');
     setCenter({ kind: 'home' });
     setSplit('');
-    setNarrowList(true);
+    setNarrowList(false);
   };
   const openBoard = () => {
+    setBrowse('');
     setCenter({ kind: 'board' });
     setSplit('');
     setNarrowList(false);
   };
   const openTeamsHome = () => {
+    setBrowse('');
     setHomeView('teams');
     setCenter({ kind: 'home' });
     setSplit('');
     setNarrowList(false);
   };
   const openAutomationsHome = () => {
-    setHomeView((v) => (v === 'chains' ? 'chains' : 'schedules'));
+    setBrowse('');
+    setHomeView((v) => (features.includes('chains') && (v === 'chains' || !features.includes('work')) ? 'chains' : 'schedules'));
     setCenter({ kind: 'home' });
     setSplit('');
     setNarrowList(false);
   };
   const newThread = (dir?: string) => {
+    setBrowse('');
     setCenter({ kind: 'new', dir: dir ?? current?.project ?? '', together: false });
     setNarrowList(false);
   };
   const newTeam = (dir?: string) => {
+    setBrowse('');
     setCenter({ kind: 'new', dir: dir ?? current?.project ?? '', together: true });
     setNarrowList(false);
   };
@@ -472,7 +519,7 @@ export function App() {
     if (t.record) items.push({ label: t.pinned ? '取消置顶' : '置顶', run: () => attempt(() => act.mark(t, { pinned: !t.pinned })) });
     if (t.needs === 'done' || t.needs === 'failed') items.push({ label: '标为已读', run: () => markSeen([t]) });
     items.push({ label: '归档', disabled: archive.ok ? false : archive.why, run: () => attempt(() => act.mark(t, { hidden: true, pinned: false }), '已归档') });
-    if (t.session) items.push(SEP, { label: '复制会话编号', run: () => navigator.clipboard?.writeText(t.session).then(() => say('已复制')) });
+    if (t.session) items.push(SEP, { label: '复制会话编号', run: () => window.RemoteCopy(t.session).then((done) => say(done ? '已复制' : '没能复制', !done)) });
     return items;
   };
 
@@ -642,8 +689,8 @@ export function App() {
           setTermOpen(true);
         }) },
       SEP,
-      { label: '查看改动', run: () => (setBrowse(name), setInspectorTab('changes'), setInspector(true)) },
-      { label: '浏览文件', run: () => (setBrowse(name), setInspectorTab('files'), setInspector(true)) },
+      { label: '查看改动', run: () => showInspector('changes', name) },
+      { label: '浏览文件', run: () => showInspector('files', name) },
     ];
     if (projEndable.length > 0) {
       items.push(SEP);
@@ -742,14 +789,30 @@ export function App() {
     if (signedIn !== null) notifyShellPagePainted();
   }, [signedIn]);
 
+  // The desktop host can suspend a retained page, but can only rebuild the overview or a live chat.
+  // Read child state and the whole outbox at probe time, including the second pane and other threads.
+  useLayoutEffect(() => {
+    (window as any).RemoteAiConsoleIdle = () => {
+      if (!signedIn || !connected || adding || endingBatch || document.querySelector('[data-console-idle="busy"]') ||
+          chatOutbox.items.some((item) => item.state === 'waiting' || item.state === 'sending')) return 'busy';
+      if (chatOutbox.items.length || split || termOpen || drawer || browse || inspectorTab !== 'changes' ||
+          menu || sideSelect || Object.keys(picked).length || modalOpen() ||
+          document.querySelector('iframe, [data-console-idle="keep"]')) return 'keep';
+      if (center.kind === 'home' && homeView === 'all') return 'home';
+      const id = current?.terminal?.id;
+      return current?.runtime === 'chat' && id && /^[a-f0-9]{32}$/.test(id) ? id : 'keep';
+    };
+    return () => { delete (window as any).RemoteAiConsoleIdle; };
+  });
+
   useEffect(() => {
     return registerSwapSafetyProbe(() => {
       const reasons: Array<'unsent_draft' | 'active_upload' | 'open_modal' | 'active_dictation'> = [];
       if (composerDirtyRef.current) reasons.push('unsent_draft');
-      if (endConfirm || handoff || settings || adding) reasons.push('open_modal');
+      if (modalOpen()) reasons.push('open_modal');
       return { safe: reasons.length === 0, reasons };
     });
-  }, [endConfirm, handoff, settings, adding]);
+  }, []);
 
   // ---- keys & F6 workspace focus cycling + detached focus self-healing
   const activePool = useMemo(
@@ -766,26 +829,29 @@ export function App() {
 
   useEffect(() => {
     const cycleWorkspaceRegion = (reverse: boolean) => {
-      const regions = Array.from(document.querySelectorAll<HTMLElement>('[data-focus-region]'));
+      const regions = Array.from(document.querySelectorAll<HTMLElement>('[data-focus-region]')).filter((el) => el.getClientRects().length);
       if (regions.length === 0) return;
       const active = document.activeElement as HTMLElement | null;
       const curIdx = active ? regions.findIndex((r) => r.contains(active)) : -1;
       const nextIdx = curIdx < 0 ? 0 : (curIdx + (reverse ? -1 : 1) + regions.length) % regions.length;
       const targetRegion = regions[nextIdx];
-      const focusable =
-        targetRegion.querySelector<HTMLElement>('[data-composer-input="1"], input:not([disabled]), textarea:not([disabled]), button:not([disabled])') ||
-        targetRegion;
+      const focusable = targetRegion.querySelector<HTMLElement>('[data-composer-input="1"]:enabled') ||
+        Array.from(targetRegion.querySelectorAll<HTMLElement>('input:enabled, textarea:enabled, button:enabled'))
+          .find((el) => el.getClientRects().length) || targetRegion;
       focusable.focus();
     };
 
     const onKey = (e: KeyboardEvent) => {
+      if (!signedIn || e.defaultPrevented || e.isComposing || menu || modalOpen()) return;
       if (e.key === 'F6') {
         e.preventDefault();
         cycleWorkspaceRegion(e.shiftKey);
         return;
       }
-      if (e.key === 'Escape' && !menu && !palette && !settings && !adding && !handoff && !endConfirm) {
+      if (isEditing(e.target) && !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) return;
+      if (e.key === 'Escape') {
         if (sideSelect || Object.keys(picked).length > 0) {
+          e.preventDefault();
           setSideSelect(false);
           setPicked({});
           return;
@@ -806,18 +872,24 @@ export function App() {
       if (k === 'k') setPalette((v) => !v);
       else if (k === 'n') newThread();
       else if (k === 'j') setTermOpen((v) => !v);
-      else if (k === 'b') setInspector((v) => !v);
+      else if (k === 'b') toggleInspector();
       else if (k === '0') goHome();
       else return;
       e.preventDefault();
     };
 
+    // A control that vanishes while it has the focus (an answered question, a closed panel) leaves it to the message
+    // box. Leaving the box by a press on a message does not: taking the focus back would clear the selection just
+    // begun, so that nothing could be copied. On a touch screen it would bring the keyboard up again.
     const onFocusOut = (e: FocusEvent) => {
       if (e.relatedTarget) return;
+      const left = e.target as HTMLElement;
       window.requestAnimationFrame(() => {
-        if (document.activeElement && document.activeElement !== document.body) return;
+        if (left.isConnected && !left.matches(':disabled')) return;
+        if (window.matchMedia('(hover: none)').matches || !window.getSelection()?.isCollapsed) return;
+        if (modalOpen() || (document.activeElement && document.activeElement !== document.body)) return;
         const composer = document.querySelector<HTMLElement>('[data-composer-input="1"]');
-        if (composer && !composer.hasAttribute('disabled')) composer.focus({ preventScroll: true });
+        if (composer?.getClientRects().length && !composer.hasAttribute('disabled')) composer.focus({ preventScroll: true });
       });
     };
 
@@ -857,8 +929,12 @@ export function App() {
       <div class="boot">
         <form
           class="login"
+          aria-busy={loggingIn}
           onSubmit={async (e) => {
             e.preventDefault();
+            if (loginPending.current || !password.trim()) return;
+            loginPending.current = true;
+            setLoggingIn(true);
             setLoginError('');
             try {
               await loginWithPassword(password.trim());
@@ -866,15 +942,18 @@ export function App() {
               setSignedIn(true);
             } catch (err: any) {
               setLoginError(err?.message || '密码不正确');
+            } finally {
+              loginPending.current = false;
+              setLoggingIn(false);
             }
           }}
         >
           <h1>Remote AI</h1>
           <p>输入电脑端窗口里显示的访问密码。</p>
-          <input type="password" placeholder="访问密码" value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} required />
-          {loginError && <div class="banner bad">{loginError}</div>}
-          <button type="submit" class="btn primary">
-            进入
+          <input type="password" aria-label="访问密码" placeholder="访问密码" autoComplete="current-password" value={password} readOnly={loggingIn} onInput={(e) => setPassword(e.currentTarget.value)} required />
+          {loginError && <div class="banner bad" role="alert">{loginError}</div>}
+          <button type="submit" class="btn primary" disabled={loggingIn || !password.trim()}>
+            {loggingIn ? '正在验证…' : '进入'}
           </button>
         </form>
       </div>
@@ -897,6 +976,7 @@ export function App() {
         terminalOpen={termOpen}
         insert={isSplit ? null : insert}
         split={isSplit}
+        onBackToList={isSplit ? undefined : () => setNarrowList(true)}
         onDraftDirtyChange={isSplit ? undefined : (dirty) => { composerDirtyRef.current = dirty; }}
         onTurnSettled={() => setChangesRefreshNonce((n) => n + 1)}
         onMenu={(e) => showMenu(threadMenu(t), e)}
@@ -910,11 +990,16 @@ export function App() {
           say('已切换 AI 继续');
         }}
         onOpenTerminal={openTerminal}
-        onOpenFiles={() => (setBrowse(''), setInspectorTab('files'), setInspector(true))}
-        onToggleInspector={() => setInspector((v) => !v)}
+        onOpenFiles={() => showInspector('files', isSplit ? t.project : '')}
+        onToggleInspector={toggleInspector}
         onToggleTerminal={() => setTermOpen((v) => !v)}
         onCloseSplit={() => setSplit('')}
         onChanged={refresh}
+        onModelReplacement={(terminal) => {
+          if (isSplit) setSplit(`t:${terminal}`);
+          else setSel({ key: `t:${terminal}`, terminal });
+          refresh();
+        }}
       />
     );
   };
@@ -950,7 +1035,7 @@ export function App() {
         onGone={goHome}
         onChanged={refresh}
         onOpenMember={(tool, session, terminal) => {
-          const t = (session && model.byKey.get(`${tool}:${session}`)) || model.all.find((x) => x.terminal?.id === terminal);
+          const t = (session && model.byKey.get(`${tool}:${session}`)) || model.byTerminal.get(terminal);
           if (t) open(t);
         }}
       />
@@ -982,8 +1067,7 @@ export function App() {
           onBack={() => setCenter(current || sel.key ? { kind: 'thread' } : { kind: 'home' })}
           onToggleExpand={() => {
             setCenter(sel.key ? { kind: 'thread' } : { kind: 'home' });
-            setInspectorTab('files');
-            setInspector(true);
+            showInspector('files', browse);
           }}
           onCiteFile={(path) => (setInsert({ nonce: Date.now(), text: `@${path}` }), setCenter({ kind: 'thread' }))}
         />
@@ -1001,7 +1085,9 @@ export function App() {
   } else {
     middle = (
       <Home
+        key={envId}
         device={device}
+        connected={connected}
         model={model}
         view={homeView}
         picked={picked}
@@ -1009,7 +1095,7 @@ export function App() {
         onAutoCount={setAutoCount}
         onOpen={open}
         onPick={pick}
-        onPickMany={(keys) => setPicked(Object.fromEntries(keys.map((k) => [k, true])))}
+        onPickMany={pickMany}
         onClearPicked={() => setPicked({})}
         onBatchAction={runBatchAction}
         onMenu={(t, e) => showMenu(threadMenu(t), e)}
@@ -1042,7 +1128,7 @@ export function App() {
 
   return (
     <div class={`shell${narrowList ? ' show-list' : ' show-main'}`}>
-      <div class="col-side" style={{ width: `${sideWidth}px` }}>
+      <div class="col-side" style={{ width: `calc(${sideWidth}px + var(--rail-width))` }}>
         <Sidebar
           device={device}
           model={model}
@@ -1085,12 +1171,15 @@ export function App() {
       <div class="col-grip" onMouseDown={(e) => dragWidth(e, 'left')} />
 
       <div class="col-main">
-        <button type="button" class="back-to-list" onClick={() => setNarrowList(true)}>
-          ← 对话列表
-        </button>
+        {!current && (
+          <button type="button" class="back-to-list" onClick={() => setNarrowList(true)}>
+            ← 对话列表
+          </button>
+        )}
         {(() => {
+          if (center.kind !== 'thread' || activePool.length < 1) return null;
           const visibleTopTabs = activePool.filter((t) => !dismissedTabs[t.key] || current?.key === t.key);
-          if (center.kind !== 'thread' || visibleTopTabs.length < 1) return null;
+          if (!visibleTopTabs.length) return null;
           return (
             <div class="active-strip" role="navigation" aria-label="活跃对话快速切换">
               <div class="active-strip-tabs">
@@ -1200,10 +1289,26 @@ export function App() {
         )}
       </div>
 
-      {inspector && center.kind !== 'new' && center.kind !== 'board' && (
+      {inspector && (
         <>
-          <div class="col-grip" onMouseDown={(e) => dragWidth(e, 'right')} />
-          <div class="col-insp" style={{ width: `${inspWidth}px` }}>
+          {compact
+            ? <div class="drawer-shade" aria-hidden="true" onClick={closeInspector} />
+            : <div class="col-grip" onMouseDown={(e) => dragWidth(e, 'right')} />}
+          <div
+            ref={inspectorPanel}
+            class={`col-insp${compact ? ' as-drawer' : ''}`}
+            role={compact ? 'dialog' : undefined}
+            aria-modal={compact || undefined}
+            aria-label={compact ? '变更与文件' : undefined}
+            tabIndex={compact ? -1 : undefined}
+            style={{ width: compact ? undefined : `min(${inspWidth}px, 100vw - var(--rail-width) - ${sideWidth + 440}px)` }}
+            onKeyDown={(e) => {
+              if (compact && !e.isComposing && !isEditing(e.target) && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+                e.preventDefault();
+                closeInspector();
+              }
+            }}
+          >
             <Inspector
               tab={inspectorTab}
               scopeKey={browse ? `proj:${browse}` : current?.key ? `thread:${current.key}` : project ? `proj:${project}` : ''}
@@ -1216,15 +1321,27 @@ export function App() {
               features={features}
               changesRefreshNonce={changesRefreshNonce}
               onTab={setInspectorTab}
-              onOpenDiff={(target) => setCenter({ kind: 'diff', target })}
-              onExpandFile={(target) => setCenter({ kind: 'file', target })}
+              onOpenDiff={(target) => {
+                setDrawer(false);
+                setNarrowList(false);
+                setCenter({ kind: 'diff', target });
+              }}
+              onExpandFile={(target) => {
+                setDrawer(false);
+                setNarrowList(false);
+                setCenter({ kind: 'file', target });
+              }}
               onCiteFile={(path) => {
+                setDrawer(false);
+                setNarrowList(false);
                 if (current) {
                   setInsert({ nonce: Date.now(), text: `@${path}` });
                   setCenter({ kind: 'thread' });
                 } else newThread(project);
               }}
               onFixGitFailure={(kind, errorText) => {
+                setDrawer(false);
+                setNarrowList(false);
                 const prompt =
                   kind === 'push'
                     ? `Git 推送失败，请帮我排查并安全修复以下错误：\n\`\`\`\n${errorText}\n\`\`\``
@@ -1237,7 +1354,7 @@ export function App() {
                   newThread(project);
                 }
               }}
-              onClose={() => setInspector(false)}
+              onClose={closeInspector}
             />
           </div>
         </>
@@ -1260,7 +1377,7 @@ export function App() {
       {settings && <SettingsDialog device={device} skin={skin} onSkin={setSkin} onToast={say} onClose={() => setSettings(false)} />}
       {palette && (
         <CommandPalette
-          threads={model.all}
+          model={model}
           onOpen={open}
           onClose={() => setPalette(false)}
           commands={[
@@ -1294,7 +1411,7 @@ export function App() {
               return extra;
             })(),
             { label: '项目终端', keys: 'Ctrl+J', run: () => setTermOpen((v) => !v) },
-            { label: '变更与文件', keys: 'Ctrl+B', run: () => setInspector((v) => !v) },
+            { label: '变更与文件', keys: 'Ctrl+B', run: toggleInspector },
             { label: '添加项目文件夹', run: addProject },
             { label: '设置', run: () => setSettings(true) },
           ]}
@@ -1391,10 +1508,10 @@ function initialSkin(): string {
     if (asked && SKINS.has(asked)) return asked;
     const native = (window as any).RemoteCliNative?.pref?.('skin');
     if (native && SKINS.has(native)) return native;
-    const saved = localStorage.getItem('rcli-skin') || 'dawn';
-    return SKINS.has(saved) ? saved : 'dawn';
+    const saved = localStorage.getItem('rcli-skin') || 'pixel';
+    return SKINS.has(saved) ? saved : 'pixel';
   } catch {
-    return 'dawn';
+    return 'pixel';
   }
 }
 

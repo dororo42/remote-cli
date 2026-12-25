@@ -33,10 +33,10 @@ struct ConsoleWebView: UIViewRepresentable {
         let controller = WKUserContentController()
         controller.add(context.coordinator, name: "remotecli")
 
-        let initialSkin = UserDefaults.standard.string(forKey: "rcli.pref.skin") ?? "auto"
+        let initialSkin = UserDefaults.standard.string(forKey: "rcli.pref.skin") ?? "pixel"
         let escapedName = computerName.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
         let escapedSkin = initialSkin.replacingOccurrences(of: "'", with: "")
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.3"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.4.3"
         let escapedVersion = appVersion.replacingOccurrences(of: "'", with: "")
         let initialSeenJson = Self.safeSeenJson(forKey: Self.seenDefaultsKey(computerId))
         let shim = """
@@ -73,6 +73,7 @@ struct ConsoleWebView: UIViewRepresentable {
             haptic: function(kind) { send('haptic', { kind: kind || 'tick' }); },
             chrome: function(color) { send('chrome', { color: color || '' }); },
             openUrl: function(url) { send('openUrl', { url: url || '' }); },
+            copy: function(text) { send('copy', { text: String(text || '') }); return true; },
             pagePainted: function() { send('pagePainted'); },
             grants: function() { return JSON.stringify(window.RemoteCliShellDescriptor); },
             pref: function(key) { return prefs[key] || ''; },
@@ -241,6 +242,13 @@ struct ConsoleWebView: UIViewRepresentable {
             case "pagePainted":
                 DispatchQueue.main.async { [weak self] in
                     self?.onPagePainted?()
+                }
+            case "copy":
+                // Only the computer's own pages: a preview of a reply's HTML runs in a frame without an origin.
+                if let text = body["text"] as? String, !text.isEmpty, text.utf8.count <= 4_194_304,
+                   !message.frameInfo.securityOrigin.host.isEmpty,
+                   message.frameInfo.securityOrigin.host == message.webView?.url?.host {
+                    UIPasteboard.general.string = text
                 }
             case "openUrl":
                 if let raw = body["url"] as? String, let url = URL(string: raw),

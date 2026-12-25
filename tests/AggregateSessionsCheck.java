@@ -13,7 +13,57 @@ public final class AggregateSessionsCheck {
         return new AggregateSessions.Entry(false, id, project, "对话", "codex", "", "", "busy", live, host, attached, "");
     }
     private static void require(boolean ok, String reason) { if (!ok) throw new AssertionError(reason); }
+    private static void checkBoardIndex() {
+        List<AggregateSessions.Thing> items = new java.util.ArrayList<>();
+        for (int i = 0; i < 61; i++) {
+            AggregateSessions.Entry entry = saved("项目 Alpha", "s" + i, "", false, "");
+            entry.used = i;
+            entry.kind = i % 2 == 0 ? "终端" : "桌面版";
+            entry.followUp = i < 3;
+            entry.said = i == 37 ? "Review 最近的日志" : "带有关键词的预览";
+            entry.folder = "D:\\work\\年度计划\\alpha";
+            if (i == 37) {
+                entry.originalTitle = "重构之前的标题";
+                entry.organizeTags = Arrays.asList("数据同步", "Node.js");
+                entry.organizeSummary = "项目整理";
+            }
+            if (i == 0) entry.organizedTitle = "关键词";
+            items.add(new AggregateSessions.Thing("pc", "电脑", entry, "history"));
+        }
+        AggregateSessions.BoardIndex index = new AggregateSessions.BoardIndex(items);
+        AggregateSessions.Board byTitle = index.filter("关键词", "", "", false);
+        require(byTitle.found.size() == 60 && byTitle.found.get(0).entry.id.equals("s0"), "Title comes before more recent preview matches");
+        require(byTitle.lastPage(30) == 1 && byTitle.page(1, 30).size() == 30, "Exactly full last page");
+        AggregateSessions.Board paths = index.filter("  年度计划   ALPHA   reVIEW  ", "", "", false);
+        require(paths.found.size() == 1 && paths.found.get(0).entry.id.equals("s37"), "Match full directory, project and preview across fields");
+        AggregateSessions.Entry match = paths.found.get(0).entry;
+        require(paths.preview(match).equals("Review 最近的日志"), "Show the matching message on a saved card");
+        require(index.filter("年度计划", "", "", false).preview(match).equals(match.folder), "Show a matching full path");
+        require(index.filter("重构之前", "", "", false).preview(match).equals("原标题 · 重构之前的标题"), "Show the matching original title");
+        AggregateSessions.Board tags = index.filter("重构 node.JS", "", "", false);
+        require(tags.found.size() == 1 && tags.preview(match).equals("主题 · Node.js"), "Combine title and detail and list only matching topics");
+        require(index.filter("", "", "", false).preview(match).equals("项目整理"), "Clear restores summary");
+        require(paths.followCount == 3 && index.filter("review", "codex", "app", false).followCount == 1,
+            "Follow-up totals honor tool and source independently of keywords");
+        require(index.filter("", "claude", "", true).followCount == 0 && index.filter("", "", "term", true).found.size() == 2, "Follow-up filter");
+        AggregateSessions.Board pages = index.filter("项目", "", "", false);
+        require(pages.lastPage(30) == 2 && pages.page(2, 30).size() == 1 && pages.page(999, 30).get(0).entry.id.equals("s0"), "Partial last page and upper bound");
+        require(pages.page(-1, 30).get(0).entry.id.equals("s60") && pages.page(1, 30).get(0).entry.id.equals("s30"), "First and middle pages");
+        require(index.filter("完全不存在", "", "", false).page(1, 30).isEmpty(), "Empty result");
+        AggregateSessions.Entry updated = saved("项目 Alpha", "s37", "", false, "");
+        updated.said = "新的回复";
+        items.set(37, new AggregateSessions.Thing("pc", "电脑", updated, "history"));
+        AggregateSessions.BoardIndex next = new AggregateSessions.BoardIndex(items);
+        require(next.filter("review", "", "", false).found.isEmpty() && next.filter("新的回复", "", "", false).found.size() == 1,
+            "A replacement snapshot invalidates the previous search");
+        AggregateSessions.Entry ended = terminal("项目 Alpha", "", "closed", "s37");
+        items.add(new AggregateSessions.Thing("pc", "电脑", ended, "ended"));
+        items.add(new AggregateSessions.Thing("other", "另一台电脑", ended, "ended"));
+        AggregateSessions.Board computers = new AggregateSessions.BoardIndex(items).filter("手机终端", "", "", false);
+        require(computers.found.size() == 1 && computers.found.get(0).url.equals("other"), "Only deduplicate a saved session on the same computer");
+    }
     public static void main(String[] args) {
+        checkBoardIndex();
         for (String name : new String[]{"agy", "opencode", "qoder", "cline", "pi"}) {
             AggregateSessions.Entry entry = new AggregateSessions.Entry(false, "session", "project", "", name, "", "", "", false, "", "", "", false, 1L);
             String label = "agy".equals(name) ? "Antigravity CLI" : "opencode".equals(name) ? "OpenCode" : "qoder".equals(name) ? "Qoder" : "pi".equals(name) ? "Pi" : "Cline";
@@ -180,6 +230,12 @@ public final class AggregateSessionsCheck {
         for (AggregateSessions.Entry entry : Arrays.asList(shell, gone, alone, past1, past2, past3, asks, waits, works, outside, held)) things.add(on.apply(entry));
         java.util.function.Function<List<AggregateSessions.Thing>, String> ids = list -> { StringBuilder all = new StringBuilder(); for (AggregateSessions.Thing thing : list) all.append(thing.entry.terminal ? thing.entry.shownTitle() : thing.entry.id).append(' '); return all.toString().trim(); };
         AggregateSessions.Board board = AggregateSessions.board(things, "", "", "");
+        require(board.pendingCount() == 2 && board.nextPending().entry == asks, "confirmation precedes waiting replies and running tasks");
+        AggregateSessions.Board waitingBoard = AggregateSessions.board(Arrays.asList(on.apply(waits), on.apply(works)), "", "", "");
+        require(waitingBoard.pendingCount() == 1 && waitingBoard.nextPending().entry == waits, "reply remains actionable when work is running");
+        AggregateSessions.Board quiet = AggregateSessions.board(Arrays.asList(on.apply(works), on.apply(shell), on.apply(past1), on.apply(past2)), "", "", "");
+        require(quiet.pendingCount() == 0 && quiet.nextPending() == null, "running, open, recent and pinned tasks do not add a shortcut");
+        require(AggregateSessions.board(things, "no-such-record", "", "").nextPending() == null, "no shortcut outside search results");
         require("a".equals(ids.apply(board.needs)), "only confirmation requests enter needs");
         require("past-2".equals(ids.apply(board.pinned)), "saved pinned records remain in pinned: " + ids.apply(board.pinned));
         require("c out".equals(ids.apply(board.active)), "pinned running tasks remain in the running group");
@@ -243,7 +299,8 @@ public final class AggregateSessionsCheck {
         past2.organizeSummary = "验证断线重连"; past2.followUp = true;
         require("past-2 past-1".equals(ids.apply(AggregateSessions.board(things, "断线重连", "", "", true).found)), "topic and summary search can span projects");
         require("past-1".equals(ids.apply(AggregateSessions.board(things, "摘要翻译", "", "").found)), "search retains the original title");
-        require(AggregateSessions.board(Collections.singletonList(on.apply(finished)), "", "", "").unseen.size() == 1, "finished and unread work has its own group");
+        AggregateSessions.Board unread = AggregateSessions.board(Collections.singletonList(on.apply(finished)), "", "", "");
+        require(unread.unseen.size() == 1 && unread.pendingCount() == 1 && unread.nextPending().entry == finished, "unread results have a shortcut");
         require("out".equals(outside.conversation()) && "past-1".equals(gone.conversation()) && shell.conversation().isEmpty(), "the conversation a mark is kept of");
         // A single identity moves between groups; pinning must not change its state category.
         for (String status : Arrays.asList("confirm", "busy", "waiting", "idle", "closed")) {
@@ -274,6 +331,7 @@ public final class AggregateSessionsCheck {
         java.util.Map<String, String> teamModels = new java.util.LinkedHashMap<>();
         teamModels.put("codex", "gpt-5.4");
         teamModels.put("claude", "claude-sonnet-4-6");
+        require("会审".equals(AggregateSessions.teamModeLabel("panel")), "Panel label on task cards");
         AggregateSessions.Entry teamVerify = AggregateSessions.Entry.teamCard(
             teamRunId, "web-shop", "重构结算页并验收", "lead", "running", "verify", "正在核对改动",
             nowSec - 120, false, Arrays.asList("codex", "claude", "agy"), teamModels, Collections.singletonList("leader"));

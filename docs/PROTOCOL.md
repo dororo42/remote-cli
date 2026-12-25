@@ -196,7 +196,7 @@ and `why` (see "The ways into a conversation, and stopping one"): by which way e
 computer's words for what cannot be done. `activity` is `active` for a conversation in a
 command-line window of its own or one with `reach`, `locked` for another that a program holds, `history` otherwise.
 
-Agents may advertise `info.features`: `codex-fork`, `codex-takeover`, `terminal-exit`, `files`, `file-upload`, `attachments`, `file-attachments`, `update`, `peek`, `organize`, `settings`, `work`, `chains`, `brief`, `schedule-days`, `chat`, `chat-agy`, `chat-params`, `teams`, `teams-v2`, `teams-models`, `teams-grouped`, `teams-roster`, `teams-effort`, `teams-flex-rounds`, `teams-promote`, `chat-model`, `handover`, `reopen`, `<tool>-team` (one per tool that can join a collaboration task on this computer, such as `opencode-team`, `qoder-team`, `cline-team`, `pi-team`), and `<tool>-desktop-open` for desktop hand-off. Agents with `chat-params` also report `info.max_mode` (`full`, `edit`, or `read`) and each terminal's effective `model`, `effort`, and `mode`.
+Agents may advertise `info.features`: `codex-fork`, `codex-takeover`, `terminal-exit`, `files`, `file-upload`, `attachments`, `file-attachments`, `update`, `peek`, `organize`, `settings`, `work`, `chains`, `brief`, `schedule-days`, `chat`, `chat-agy`, `chat-params`, `teams`, `teams-v2`, `teams-models`, `teams-grouped`, `teams-roster`, `teams-effort`, `teams-flex-rounds`, `teams-panel`, `teams-promote`, `chat-model`, `handover`, `reopen`, `<tool>-team` (one per tool that can join a collaboration task on this computer, such as `opencode-team`, `qoder-team`, `cline-team`, `pi-team`), and `<tool>-desktop-open` for desktop hand-off. Agents with `chat-params` also report `info.max_mode` (`full`, `edit`, or `read`) and each terminal's effective `model`, `effort`, and `mode`.
 (the work capabilities are described in "The owner's work", below; `organize` is described in "Conversation organization"). These are forwarded
 under `device.features`. Sessions may include `can_takeover`, `ownership_known`, and `takeover_reason`.
 Every session and every terminal carries `team`: the id of the collaboration task it is or was a member of, `""` for
@@ -216,7 +216,9 @@ Each terminal also says what it is doing:
 | `idle` | waiting for the next message; `done: true` only when a turn genuinely finished (never set on intentional `outcome: "stopped"`, `session_boundary: true`, or `stale: true` decay) |
 | `ended`, `failed` | it has ended; `failed` with an exit code other than 0 |
 
-PTY status adjudication (`StatusAdjudicator`) follows authority precedence **Structured Chat > CLI Hook > OSC 7501 > OSC 0/2 Window Title > 4s output silence**, with a 2-minute hook silence fallback to OSC 7501 (immediate `confirm` override for `agy`), settled-turn anti-reopen protection (earlier OSC `working` cannot reopen a hook-settled `idle`), and 30-minute staleness decay (`stale: true`, surfacing as `idle` without claiming `done: true`). Structured chats may also report optional `outcome` (`"done"`, `"stopped"`, `"failed"`) and `working_mode: "monitoring"` (on both terminal listings and `state` events when the main turn ended while background commands are still running).
+PTY status adjudication (`StatusAdjudicator`) follows authority precedence **Structured Chat > CLI Hook > OSC 7501 > OSC 0/2 Window Title > 4s output silence**, with a 2-minute hook silence fallback to OSC 7501 (immediate `confirm` override for `agy`), settled-turn anti-reopen protection (earlier OSC `working` cannot reopen a hook-settled `idle`), and 30-minute staleness decay (`stale: true`, surfacing as `idle` without claiming `done: true`). Structured chats may also report optional `outcome` (`"done"`, `"stopped"`, `"failed"`) and, while busy, `working_mode` in terminal listings and `state` events.
+
+`monitoring` means the main turn ended while background commands are still running. `compacting` begins on Codex `item/started` for `contextCompaction`, possibly before the user message appears. Display elapsed time from the state event's `at` until `item/completed` restores ordinary busy status or the turn ends, including interruption. Codex provides no percentage in this item.
 
 `asks` is given for a terminal whose phase is `confirm`: up to 14 lines from the bottom of its screen, the question
 it waits on, so that a viewer can show it where it offers to answer (`input` with `\r` for yes, `\x1b` for no).
@@ -421,7 +423,10 @@ hooks and the configuration backup. Codex may require reviewing the changed defi
   "title": "...", "stamp": "<the computer's word for how its file was>", "status": "busy"}`. A page that follows a
   conversation asks again every moment and says what it has, `"since": "<that stamp>"`: the computer then answers
   `{"same": true, "stamp": "...", "status": "..."}` unless the file has changed. `status` is how the conversation
-  stands now, as in the list. A computer of an earlier version gives no stamp and answers in full every time.
+  stands now, as in the list. The console keeps the messages and `asked` when `same` is true. It pauses
+  polling in a hidden tab and refreshes on return. The relay accepts numeric stamps with dots, Linux
+  `u<updated>` stamps and handover stamps with up to 32 comma-separated parts followed by `.h<turns>`.
+  A computer of an earlier version gives no stamp and answers in full every time.
 - `{"action": "answer", "ask": "<id of the request>", "allow": true|false}` answers the request for permission the
   conversation waits on. → `{}`. A request that was answered meanwhile, on the computer or the phone, is refused.
 - `{"action": "say", "text": "<1 to 8000 characters>"}` leaves a message for it. → `{"now": true}` when the tool
@@ -683,11 +688,11 @@ on as the operation `work_<action>` and keeps nothing.
 | `handoff` | `from`, `to` (two different conversations; `to` is open), optional `note` (at most 1,000 characters) | `{"status": "accepted", "note": "...", "length": n}`; held for up to 85 seconds, as a message for an idle conversation is |
 | `brief` | `from` (a conversation the computer lists), optional `note` (at most 1,000 characters); needs `brief` | `{"text": "...", "tool", "dir", "title"}`: what `handoff` would say, said to nobody |
 | `teams` | none; needs `teams` | `{"teams": [...]}`: multi-AI collaboration tasks kept on this computer |
-| `team_start` | `item`: `id` (16 to 32 hex digits; repeated id returns the existing task), `mode` (`review`, `lead` or `compare`), `dir` (a workspace name), `goal` (1 to 4,000 characters), optional `discuss` (boolean for `review` / `lead`: run a read-only planning round before writing), optional `rules` (at most 1,000 characters of custom delegation preference), `tools` (2 chat-capable tools for `review`: `[writer, reviewer]`; 2 to 4 distinct chat-capable tools for legacy `lead`: `[leader, ...members]`; 2 to 3 distinct chat-capable tools for `compare`), optional `roster` (for `lead` with `teams-roster`: `[{role, tool, model, effort?}]`, first entry `leader`, optional `member-1`..`member-3`; `auto_roster: true` supplies only `leader`), `rounds` (1 to 10, default 3; 1 for `compare`; `0` for `lead` leaves the number to the leader, 自由轮数, and needs `teams-flex-rounds`), optional `models` (`{tool: model}` for tools of `tools`; a non-empty model needs `teams-models`), optional `efforts` (`{tool: effort}` or `roster[*].effort`; a non-empty effort needs `teams-effort`), optional `from_terminal` (32 hex digits: promote an idle live structured chat in `dir` in-place as `leader`/`writer` for `lead`/`review` without `discuss`; needs `teams-promote`), optional `context` (at most 6,000 characters of agreed pre-collaboration background synced to members; needs `teams-promote`) | `{"team": {...}}` |
-| `team_models` | none; needs `teams-models` | `{"models": {"codex": [{"id", "label", "efforts"?, "default_effort"?, "is_default"?}], "claude": [...], "agy": [...]}}`: for each chat tool installed on the computer, the models and reasoning effort tiers it lists itself (empty lists where it lists none: only its default is offered) |
-| `team_say` | `team`: its `id`, `text` (up to 4,000 characters, may be empty when attachments are present), optional `target` (role or tool name, max 32 chars), optional `attachments` (1–4 reserved attachment paths as specified under Uploads). Requires `teams-v2`. | `{"team": {...}}`: interjects while `running`, resumes with guidance while `paused`, refines candidates while `choose`, or starts a follow-up round after `done`/`stopped` (`review`/`lead`) |
+| `team_start` | `item`: `id` (16 to 32 hex digits; repeated id returns the existing task), `mode` (`review`, `panel`, `lead` or `compare`), `dir` (a workspace name), `goal` (1 to 4,000 characters), optional `discuss` (boolean: `review` runs a read-only planning round before writing, the leader of a `lead` task is told to ask for proposals first), optional `rules` (at most 1,000 characters of custom delegation preference), `tools` (2 chat-capable tools for `review`: `[writer, reviewer]`; `[editor, ...reviewers]` with 2 or 3 distinct reviewers for `panel` (requires `teams-panel`); 2 to 4 distinct chat-capable tools for legacy `lead`: `[leader, ...members]`; 2 to 3 distinct chat-capable tools for `compare`), optional `roster` (for `lead` with `teams-roster`: `[{role, tool, model, effort?}]`, first entry `leader`, optional `member-1`..`member-3`; `auto_roster: true` supplies only `leader`), `rounds` (`review`, `panel`: 1 to 10, default 3; a `lead` task has none, whatever is sent: `team.rounds` is 0), optional `models` (`{tool: model}` for tools of `tools`; a non-empty model needs `teams-models`), optional `efforts` (`{tool: effort}` or `roster[*].effort`; a non-empty effort needs `teams-effort`), optional `from_terminal` (32 hex digits: promote an idle live structured chat in `dir` in-place as `leader`/`writer` for `lead`/`review`/`panel` without `discuss`; needs `teams-promote`), optional `context` (at most 6,000 characters of agreed pre-collaboration background synced to members; needs `teams-promote`) | `{"team": {...}}` |
+| `team_models` | optional `refresh` (boolean: bypass the computer's cached model list and re-query installed tools); needs `teams-models` | `{"models": {"codex": [{"id", "label", "efforts"?, "default_effort"?, "is_default"?}], "claude": [...], "agy": [...]}}`: for each chat tool installed on the computer, the models and reasoning effort tiers it lists itself (empty lists where it lists none: only its default is offered). For Codex, `model/list` is reconciled with `config/read` (and `<base_url>/models` for custom API providers without `model_catalog_json` / `model_catalog_url`), and the cache invalidates automatically when local tool config or catalog files change |
+| `team_say` | `team`: its `id`, `text` (up to 4,000 characters, may be empty when attachments are present), optional `target` (role or tool name, or in a `lead` task a `task_id`; max 32 chars), optional `attachments` (1–4 reserved attachment paths as specified under Uploads). Requires `teams-v2`. | `{"team": {...}}`: interjects while `running`, resumes with guidance while `paused`, refines candidates while `choose`, or goes on after `done`/`stopped` (a further round for `review`, a turn of the leader for `lead`) |
 | `team_pick` | `team`: its `id`, `tool`: winning tool name (from `CHAT_TOOLS`) or `""` to discard all; needs `teams-v2` | `{"team": {...}}`: checks and applies the chosen `compare` worktree patch to the main project folder (or discards all) and removes all temporary worktrees |
-| `team_swap` | `team`: its `id`, optional `role` (role or tool name, max 32 chars), `tool`: replacement chat-capable tool, optional `note` (max 1,000 chars), optional `model` (that role/tool's model from now on; needs `teams-models`), optional `effort` (that role/tool's reasoning effort tier, `""` to reset to tool default; non-empty needs `teams-effort`); needs `teams-v2` | `{"team": {...}}`: swaps a role's AI, model or reasoning effort, or reassigns an execution member's task to another installed AI mid-run or while paused |
+| `team_swap` | `team`: its `id`, optional `role` (role or tool name, or in a `lead` task a `task_id`; max 32 chars), `tool`: replacement chat-capable tool, optional `note` (max 1,000 chars), optional `model` (that role/tool's model from now on; needs `teams-models`), optional `effort` (that role/tool's reasoning effort tier, `""` to reset to tool default; non-empty needs `teams-effort`); needs `teams-v2` | `{"team": {...}}`: swaps a role's AI, model or reasoning effort, or reassigns an execution member's task to another installed AI mid-run or while paused |
 | `team_stop` | `team`: its `id` | `{}` |
 | `team_resume` | `team`: its `id` (must be `paused`) | `{}` |
 | `team_remove` | `team`: its `id` (must not be `running`) | `{}`: every terminal the task began (its leader's, members', and those it replaced) is closed; their conversations stay in the tools' history, listed by themselves |
@@ -774,55 +779,52 @@ an ordinary phone chat (`Chats.cs`) in the task's project folder so the owner ca
 member from the phone. Up to 3 tasks may be active (`running` or `paused`) at once and up to 10 are kept in
 `teams.dat` (encrypted for the Windows account). On restart, previously `running` tasks restore as `paused` waiting
 for `team_resume`.
+- `panel` (会审, Windows, `teams-panel`, `agent-windows/Panel.cs`) takes `tools` in the order `[editor, ...reviewers]`.
+  Pick two or three distinct reviewer tools. The editor can use one of those tools in a separate conversation.
+  `writer` is the editor role. Reviewer roles are tool names. No `roster`, `discuss`, `team_swap` or targeted `team_say`.
+  On in-turn promotion, `brief` waits for the caller to finish. Otherwise `inspect` starts immediately.
+  All reviewers get the same read-only request. Each rereads the current project. The host collects their answers
+  in tool order (head and tail up to 8,000 characters each) before sending a single `edit` turn to the editor.
+  The editor's first line drives the transition. `PANEL: REVISED` starts another review. At `rounds` the task pauses
+  with an unverified revision. `team_resume` adds one round, up to 20 total. `PANEL: WAIT` pauses in `decision` until
+  the owner replies via `team_say`. A bare resume cannot approve choices. `PANEL: DONE` ends the task, with unanimous
+  approval reported only for all `REVIEW: PASS` answers. An unknown editor status pauses for clarification.
+  Interruptions preserve collected reviews. Owner guidance takes effect at the next step and follows subsequent rounds.
 - `review` (写审): optionally runs a read-only `discuss` round first; then the writer makes changes; when its turn ends, the computer runs `git status`/`git diff` in the
   project folder and passes the changes plus the writer's summary to a read-only reviewer, which starts its reply with
   `REVIEW: PASS` or `REVIEW: CHANGES`. Findings loop back to the writer until it passes or `rounds` are exhausted.
-- `lead` (领队) can gather read-only `discuss` proposals from preselected members. Each round runs from the leader's assignment
-  through member execution and the leader's verification (`phase: "verify"`). The leader receives the combined answers, project
-  changes and quotas, inspects the results and runs applicable checks. A `DONE` before the first assignment opens verification
-  for work the leader completed directly. A `VERIFIED: <checks and results>` followed by `DONE: <summary>` in a verification turn
-  marks the task `done` and stores the evidence in the log under `验收`. A new assignment in verification increments `round` and
-  starts another member batch. Each round's aim is the leader's, by what it has seen (the changes, checks and members'
-  reports): a first round that meets the goal goes straight to acceptance and ends, and a later round may be a read-only
-  re-check alone. With `rounds` 0 (自由轮数, `team.rounds` stays 0, also in `teams.dat`) the workflow can run through
-  round 20 without an owner-specified cap. The last acceptance carries `team.last: true` in the detail response.
-  At the final round, further assignments or a second reply without verification evidence
-  leave the task `paused` with the rounds spent: the assignments are kept, nothing goes out, and the note says so;
-  `team_resume` (or a `team_say`, whose text goes along) adds one round and sends the kept assignments, or asks the leader
-  to go on where none were kept. A task stops instead only at 20 rounds. Earlier rounds pause after a second reply without
-  evidence. A message to a running leader is included in the next workflow turn, so a leader reply cannot advance the
-  workflow while members are still reporting.
-- A progress-only reply returns to the same member up to twice per round (logged under `继续`).
-  When a member reports a blocker with `阻塞：<reason>` or still reports progress after both reminders,
-  the agent collects the other members' replies and gives the batch to the leader with `phase: "decision"`.
-  The leader can resolve the issue or assign the remaining work in a new round. The usual round limit applies.
-  A leader's `DONE` in this phase opens a separate verification turn.
-- How the leader gives out work is part of its prompts, not of the protocol: its first turn (also when its conversation
-  is begun anew) has it settle first what the user is to get and what evidence shows it is met, and then work together
-  only as much as the work wants: a simple task goes to the one best placed (the leader itself or one member), a design
-  alone is delivered as a design, work is split only where it is large or wants different strengths (by strength,
-  quota, dependency and file ownership, one file to one member; design and building split among several have the
-  interfaces and file ownership settled before the building goes out by module), and another AI reviews read only
-  where a change is wide, risky or uncertain. The decision,
-  acceptance and owner's-supplement turns ask against that product and its evidence; acceptance may give out the next
-  step as well as fixes. A member is told to deliver what was assigned (a design, not an implementation besides) with
-  the evidence asked for. Which member gets which work stays the leader's judgement: `tests/TeamsCheck.cs` fixes what
-  each turn says and when it goes out, `tests/TeamsLive.cs` runs the choice on the real tools.
+- `lead` (分工协作): the leader is an ordinary conversation that gives work out with the task tools of `remote_ai`
+  (`delegate_task`, `task_send`, …; "Tasks a conversation gives out", below) and hears each result as it comes. There are
+  no rounds, no lines to be read out of its answers and no separate acceptance: `phase` is `""` while the leader is at
+  work and `"members"` while only its tasks are. The task is `done` when the leader's turn ends with nothing it gave out
+  still open or untold; `note` is the beginning of that last answer, which the leader is told to write for the owner.
+  - `team.tasks` lists the work given out, oldest first (at most 60): the fields of the `task` event below, without `t`
+    and `id`, and `session` once the member's conversation is known in its tool. The record (`log`) says under `成员`
+    when a task began, waited, asked, ended, or was taken over.
+  - Whom the leader may give work to: the members set by the owner (each with its `model` and `effort`), or every
+    installed AI with `auto_roster`. Which AI does which kind of work is decided by `agent-windows/Crew.cs`.
+  - A leader that fails, or that the owner replaces (`team_swap` with `role: "leader"`), leaves its tasks at work; what
+    they hand in is kept and told to the next leader, whose first words list the tasks. A leader's conversation closed
+    on the phone pauses the task in the same way.
+  - `team_stop` and a restart of the program end the open tasks (`cancelled`); the leader is told once, with the next
+    words it is given, which were cut off.
+  - The leader's words are fixed by `tests/LeadCheck.cs`; `tests/delegations_live.py <leader> <member> lead` runs a whole
+    task on the real tools.
 - `review` likewise pauses with the reviewer's findings kept when the `rounds` are spent without `REVIEW: PASS`; going on
   hands them to the writer in the round added.
 - `compare` (并行比稿, `agent-windows/Worktrees.cs`): creates one detached Git worktree per candidate under `<dataDir>/worktrees/<teamId>/<tool>` and runs 2–3 distinct AIs in parallel; when finished, the task enters `choose` with per-candidate summaries, file stats and diffs. `team_say` can refine one or all candidates before picking; `team_pick` verifies and applies the chosen candidate's binary-safe patch (`git apply --check` then `git apply`) to the main project folder (leaving the main folder untouched on conflict) and removes all temporary worktrees (or discards all when `tool: ""`).
-- `team_say` lets the owner interject mid-run, resume a paused task with guidance, refine `compare` candidates, or continue `review`/`lead` tasks into a new round after `done`/`stopped`.
-  In a running `lead` task after the optional discussion, omitting `target` queues the message for the leader's next turn.
-  A message addressed to an execution member goes directly to that member.
-- `team_swap` lets the owner switch a role's AI or reassign a member's task to another installed AI at any time (`review`/`lead`). When a member fails mid-run (e.g. quota exhausted), `lead` mode reports the failure and live quotas back to the leader to reassign automatically (and adds an available backup AI if needed), while `review` mode and failed leaders automatically switch to an available backup AI before falling back to `paused`.
+- `team_say` lets the owner interject mid-run, resume a paused task with guidance, refine `compare` candidates, or go on with a `review`/`lead` task after `done`/`stopped`.
+  In a `lead` task a message without `target` goes to the leader at once; one with a `task_id` goes to that member alone
+  (`task_send`), which takes it up in its own conversation also after it had handed in.
+- `team_swap` lets the owner switch a role's AI, or in a `lead` task give a member's work (`role`: its `task_id`) to another installed AI, at any time; the new one is told what was asked and that part of it may be done. `review` members and leaders that fail switch to an available AI by themselves before falling back to `paused`; a task whose AI was chosen by the computer goes to the next one when an account has run out.
 - Agents supporting `team_say`, `team_pick`, `team_swap`, `discuss` and `compare` advertise `teams-v2`; relays reject those actions with an upgrade prompt when talking to older `teams`-only agents.
 
 **Selecting members** (`teams-roster`). `team_start.item.roster` is an ordered array of `{role, tool, model, effort?}` entries for `lead` (分工协作).
 The first role is `leader` (领队). Preselected teams have one to three additional roles named `member-1`, `member-2` and `member-3` (执行成员).
-Each role has its own conversation, model and optional reasoning effort (`effort`, omitted when empty for the tool's default). Roles may share a tool and its account quota. `model` can be empty or omitted for
+Each role has its own model and optional reasoning effort (`effort`, omitted when empty for the tool's default). Roles may share a tool and its account quota. `model` can be empty or omitted for
 the tool's default. The relay derives `tools` from the roster and includes the roster in `team` and `device.team_cards`.
-`team_say.target` and `team_swap.role` use the role name. For example, `member-2` addresses only that member. A `team_swap`
-can also change a role's model or reasoning effort while keeping the same tool. An explicit empty `model` or `effort` selects the tool's default.
+Every task given to a member is a conversation of its own, begun with that member's model and effort. `team_swap` with
+`role: "leader"` can also change the leader's model or reasoning effort while keeping the same tool. An explicit empty `model` or `effort` selects the tool's default.
 
 **Restarting a member** (重启成员). A `team_swap` whose `tool` is the role's own tool restarts that member: the computer
 ends the program of the member's chat and starts its tool again on the same conversation in the same terminal (Claude
@@ -837,28 +839,17 @@ even when the phone opened it with a message). Closing an awaited member's chat 
 waiting on a closed terminal; when a later dispatch or resume finds a member's terminal closed, the task reopens that
 member's known `session` (falling back to a new conversation if the session cannot be loaded). Resuming a paused task,
 sending follow-up guidance to a paused task, quota window reset, or a member completing a turn clears stale failure
-marks so the leader can assign previously paused or quota-exhausted members again; existing roster members are not
-silently dropped for a cached quota reading once their failure mark is cleared. Sending a message directly inside a
-paused or stopped leader's chat re-engages the workflow when the leader replies with `ASSIGN` or `DONE` (stopping any
-stale sibling member turns), and sending directly inside a paused awaited member's chat resumes the task so its
-completed answer still reaches the leader.
+marks. Sending a message directly in a leader's chat sets its task `running` again, whatever its state, and sending
+directly in the chat of a paused awaited `review` member resumes the task.
 
 A member whose whole answer is only its tool saying that its account ran out (at most 600 characters, words such as
-`quota reached`, `usage limit reached`, `upgrade your plan`, `额度已用完`, and no `ASSIGN`, `DONE`, `VERIFIED` or
-`REVIEW` line; Antigravity CLI 1.5 ends such a turn as done) is taken as a failed turn for quota, as a tool error is.
+`quota reached`, `usage limit reached`, `upgrade your plan`, `额度已用完`, and no `REVIEW` line; Antigravity CLI 1.5 ends such a turn as done) is taken as a failed turn for quota, as a tool error is.
 
-The Linux Python agent also advertises `teams-roster`. Each role owns a separate conversation, including when multiple roles use the same provider. At the round limit the leader receives the final member reports and must return `VERIFIED` evidence and a `DONE` summary. Requested fixes wait for the user to add a round. Linux uses each tool's default model and reasoning effort.
+On Linux the roster chooses tools only: each runs with its own default model and reasoning effort.
 
-With `item.auto_roster: true` (自动组队), the request supplies only a `leader` entry (including its chosen `model` and `effort`). The agent shows the leader every installed provider's shared quota
-and offers by name, with examples built from them, only the providers that can still take work: an `ASSIGN` to one that
-failed in the task or has a spent quota window is not given out. With none left the leader is told to work alone or report the blocker.
-The leader can work directly or write `ASSIGN member-1 claude: <task>` to create a member, `ASSIGN member-1: <task>` to reuse it,
-or specify a different provider to switch it. At most three members can be allocated. The task publishes each new member's
-role and provider as it is assigned, and uses the provider's default model. Without `roster`, legacy lead tasks keep
-their `tools`, `models` and optional `efforts` maps and use `ASSIGN <tool>: <task>`. A task continues on the lines
-under its `ASSIGN` line up to the next `ASSIGN`, `DONE` or `VERIFIED` line (at most 8000 characters), so a step list
-reaches the member whole. During acceptance the leader may merge and revise members' results itself and hands larger
-fixes back with `ASSIGN`; it does not edit while members are still working.
+With `item.auto_roster: true` (自动组队), the request supplies only a `leader` entry (including its chosen `model` and
+`effort`). The leader names the kind of work and the computer picks the AI. Without `roster`, a lead task keeps its
+`tools`, `models` and optional `efforts` maps; its members are the tools after the first.
 
 **Models and reasoning effort** (`teams-models`, `teams-effort`, `agent-windows/Models.cs`). Tasks without a roster keep one model and optional effort per tool (`team.models`, `team.efforts`, with the tool's default for an omitted choice). Roster tasks keep `model` and optional `effort` on each role (persisted in `teams.dat` and `restart.json` across restarts and subsequent rounds). The agent uses the model and effort for the
 first turn, subsequent rounds (both continuing turns on an active conversation and sessions reopened after close/restart/`team_resume`), `team_swap` or failover, `discuss` and `review` readers, and `compare` candidates. They reach the tools as:
@@ -879,7 +870,7 @@ relay refuse anything else, since the values go onto a command line or RPC reque
 `teams-models`, and non-empty `effort`/`efforts` only to a computer with `teams-effort`, refusing them otherwise.
 
 **Tasks in the lists** (`teams-grouped`). `device.team_cards` (newest first, at most 10; `[]` while remote access is
-off) gives each task as `{"id", "dir", "goal" (cut to 200), "mode", "state", "phase" ("", "discuss" or "verify"),
+off) gives each task as `{"id", "dir", "goal" (cut to 200), "mode", "state", "phase" ("", "discuss", "members"; "verify" from computers before this),
 "note" (cut to 200), "updated" (Unix seconds of its last step), "awaited" (roles), "tools", "models"}`, with optional
 `efforts`, `roster` (carrying `effort` when set) and `auto_roster` for lead tasks, and with
 `"confirm": true` where a member whose turn it waits for asks for a confirmation. Each terminal and session carries
@@ -893,15 +884,18 @@ Once a task is removed nothing carries its id any more and its conversations are
 **Older relays and computers.** A relay from before these filters `info.features` to what it knows and rebuilds each
 question field by field: it drops `organize`, `teams-models`, `teams-grouped`, `teams-roster`, `teams-effort` and `teams-flex-rounds` from `device.features`, gives no `team_cards` and
 no `team` fields, refuses `team_models` as unsupported, and passes `team_start` and `team_swap` without `models`, `model`, `efforts` or `effort`. A viewer therefore offers models, grouping, roster and reasoning effort only where `device.features` has those words (degrading unsupported reasoning effort to tool default with an upgrade note), which only a
-relay and a computer that both have them give. A computer without `teams-models` or `teams-effort` is refused non-empty model/effort choices by the relay, and one
-without `teams-flex-rounds` is refused `rounds` 0, so a team never starts silently with defaults the owner did not choose.
+relay and a computer that both have them give. A computer without `teams-models` or `teams-effort` is refused non-empty model/effort choices by the relay, so a team never starts silently with defaults the owner did not choose. A computer from before `team.tasks` runs a
+lead task in rounds of `ASSIGN` lines (3, as none are sent); the viewer then shows its leader and its record only.
 
 ## Chats
 
 With the `chat-model` and `reopen` capabilities, a viewer may also send `start` with `reopen`, the original
-`dir` and `tool`, `form: "chat"`, `model` (empty for the tool default) and optional `effort`. This reopens a saved,
-idle, standalone Claude Code, Codex or Antigravity chat in its original workspace, with the same session and
-permission mode. Passing `restart: true` with `reopen` (keeping the same `form` on any idle standalone session tool,
+`dir` and `tool`, `form: "chat"`, `model` (empty for the tool default), optional `effort` and optional `mode`.
+This reopens an idle standalone chat in its original workspace and continues its saved session. The permission
+mode carries over unless the viewer specifies another mode within the computer's permission limit. If the chat
+has never received a message and has no saved session, the computer opens a fresh chat with the requested
+parameters. Its acknowledgment includes `result.replaced_empty: true` so the viewer can follow the returned
+terminal ID even when the tool assigns a new session ID. Passing `restart: true` with `reopen` (keeping the same `form` on any idle standalone session tool,
 even before a brand-new chat has received a saved session ID) cold-restarts the underlying CLI process in place, retires
 any warm pooled shared server for that tool (`SharedServerPool.Retire`), reloads cold-loaded configs (MCP servers, skills,
 rules, environment variables, credentials), preserves `model`, `effort`, `mode` and `worktree`, and emits a confirmation
@@ -980,10 +974,11 @@ On Windows (`agent-windows/Peers.cs`), a chat can consult another installed chat
 mid-turn through a per-conversation local MCP server (`remote_ai`, tool `ask_ai(tool, question, fresh?, model?, effort?)`) bridged by
 `RemoteCliAgent.exe --mcp <pipe> <token>` over a named pipe (`RemoteCli.peers.<hash>`). For standalone project chats
 not yet inside a collaboration task, `remote_ai` also exposes `start_collaboration(goal, mode?, context?, members?, reviewer?, rounds?, rules?)`
-(default `mode: "lead"`, `auto_roster: true`, `rounds: 0`): calling it displays a phone confirmation card via the chat's
+(default `mode: "lead"`, `auto_roster: true`): calling it displays a phone confirmation card via the chat's
 `ask` event (without `always`), and upon user approval promotes the current conversation in-place as the task's `leader`
-or `writer`, returning the collaboration prompt inside the active turn so `ASSIGN` / `DONE` takes effect when the turn
-finishes. The server is attached only
+or `writer`, returning the collaboration prompt inside the active turn, so that a leader gives work out in that same turn.
+For `mode: "panel"`, `members` lists two or three distinct reviewer tools (defaults to two, preferring tools other
+than the caller). The caller becomes the editor and yields the current turn before reviews start. The server is attached only
 for that session without modifying global tool settings: Claude Code receives `--mcp-config <temp.json>` (with
 `MCP_TOOL_TIMEOUT=300000`), Codex receives `-c mcp_servers.remote_ai.{command,args,tool_timeout_sec,startup_timeout_sec}`
 on `codex app-server`, and Antigravity CLI receives `mcpServers` in ACP `session/new` / `session/load`. The stdio
@@ -1012,17 +1007,28 @@ Pass `next_offset` as `offset` with the same tool filter to read the next page.
 
 #### Tasks a conversation gives out (`delegate_task`)
 
-A conversation the phone runs (a chat with a terminal id, not one in read mode) is also offered four task tools by the
+A conversation the phone runs (a chat with a terminal id, not one in read mode) is also offered five task tools by the
 same `remote_ai` server (`agent-windows/Delegations.cs`, `agent-linux/delegations.py`; capability `tasks`). A
 conversation that is itself such a task can consult peers (`ask_ai`, plus `list_models` on Windows), so work is given out one level deep.
 
-- `delegate_task(tool, task, title?, model?, isolation?)`: begins a new conversation of `tool` (any installed chat tool,
-  the caller's own included) in the caller's folder, or with `isolation: "worktree"` in a new Git worktree of the project
+- `delegate_task(task, kind?, tool?, files?, after?, read_only?, title?, model?, effort?, isolation?)`: begins a new
+  conversation in the caller's folder, or with `isolation: "worktree"` in a new Git worktree of the project
   (`Worktrees.CreateSessionWorktree` on Windows, a detached worktree on Linux). Its permission mode is the caller's,
   never wider than `RemoteMaxMode`. Its first words are `【子任务】<caller> 在另一段对话里把这项工作派给你…` followed by
-  `task` and how to report. The call returns at once: `已派出子任务 <id>（<tool> · <title>）` and the instruction not to
-  wait or poll. Windows also accepts `effort` and includes the selected model and effort in the confirmation.
-  At most 6 tasks of one conversation run at once.
+  `task`, the results it waited for, what others are doing in the same folder, and how to report. The call returns at
+  once: `已派出子任务 <id>（<tool> · <title>）` and the instruction not to wait or poll. `model` and `effort` are Windows only.
+  - `kind` (`build`, `debug`, `ui`, `write`, `review`, `research`) lets the computer pick the AI (`agent-windows/Crew.cs`,
+    `agent-linux/crew.py`): by what each is good at, how much of its account is used and what it has at hand; a review goes
+    to another AI than the giver where there is one. `review` and `research` read only unless `read_only` says otherwise.
+    An AI picked this way whose account runs out is replaced by the next (told what was asked and to look at the changes
+    made so far) and is passed over for 20 minutes; one named by `tool` is not replaced, its failure is told.
+  - `files`: what it will change, relative to the folder. A task that would change the same files as one at work in the
+    same folder waits for it. `after`: ids of tasks it needs; it begins when they have completed, with their results in
+    its first words, and is given up (and told) where one of them did not complete.
+  - At most 6 tasks of a conversation are at work at once, the others wait (`queued`, with the reason in `note`); at most
+    16 may be open.
+- `task_send(task_id, message)`: says something to a task. At work, it hears it now; waiting, it begins with it; ended,
+  it goes on in the same conversation (the tool's own session) and hands in again.
 - `task_status(task_id)`: state and, once ended, the result (folded to 24,000 characters); marks it delivered.
 - `task_cancel(task_id, reason?)`: stops and closes the task's conversation; an ended task keeps its result.
 - `task_answer(task_id, answer)`: answers the question with choices a task asks, by the choice's number (from 1) or
@@ -1032,15 +1038,17 @@ When a task's turn ends (`done` → completed, `stopped` → cancelled, `failed`
 result is told to the giver with `say`: at once where the giver is `idle`, else when the giver's turn ends; results of
 several tasks that ended meanwhile go in one message. The message begins `【子任务结果】…由 Remote AI 送回，不是用户的新要求`,
 gives each task as `## 子任务 <id>（<tool> · <title>）已完成，用时 N 秒` and its result (12,000 characters in all; a
-longer one is folded where it is alone, else pointed to `task_status`), says how many still run, and asks to go on with
+longer one is folded where it is alone, else pointed to `task_status`), says how many are still open, and asks to go on with
 the work. A question with choices from a task is told the same way, beginning `【子任务提问】`. The giver stopped
 (`turn` `stopped`) or ended stops its open tasks. A task whose conversation ends by itself fails and is told.
+An answer that only says work is still under way ("测试还在跑") is sent back to the same conversation, at most twice, instead
+of being told as a result.
 
 What the phone sees:
 
 - The giver's stream carries a `task` event per change: `{"t": "task", "id": "task-<id>", "task_id", "tool", "title",
-  "state": "running" | "waiting" | "completed" | "failed" | "cancelled", "terminal" (the task's conversation),
-  "started", "ended"?, "model"?, "effort"? and "default_model"? (Windows, when the CLI default was requested and is known), "error"?, "worktree"?, "branch"?, "question"? and "choices"? (while waiting),
+  "state": "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled", "terminal" (the task's conversation),
+  "started", "ended"?, "kind"?, "note"? (why it waits, or who took it over), "after"?, "files"?, "read"?, "turns"? (how often it was given more), "model"?, "effort"? and "default_model"? (Windows, when the CLI default was requested and is known), "error"?, "worktree"?, "branch"?, "question"? and "choices"? (while waiting),
   "said"? (first line of the result)}`. The same `id` again updates the card in place.
 - The task's terminal in the list carries `parent` (the giver's terminal id) and `task` (the 8-hex id); the relay keeps
   both. The pages leave a task out of the lists while its giver is listed, unless it waits for a confirmation.
@@ -1069,7 +1077,7 @@ The events (`t` names the kind; `at` is the computer's time in milliseconds):
 
 | `t` | Fields | Means |
 | --- | --- | --- |
-| `state` | `state`: `starting`, `busy`, `confirm`, `idle`, `ended`; `at` | how it stands; `busy` from what was said until the turn ends |
+| `state` | `state`: `starting`, `busy`, `confirm`, `idle`, `ended`; `at`, optional `working_mode` | Busy sub-modes include `monitoring` for background tasks and `compacting` for Codex context compaction. A new state without a mode clears the previous mode. |
 | `session` | `session` | the conversation's id in its tool, once known |
 | `history` | `messages` (as `/api/conversation` gives them: `role` including `switch` with `tool` and label `text`, plus `detail`, `result`), `more` | what was said before, where a saved or handed-over conversation is gone on with; it comes before what follows |
 | `item` | `id`, `kind` (`user`, `text`, `thought`, `step`, `note`), `text`, `at`; a `user` item may have `op` (the phone's operation id it came of); a `step` has `name`, `detail` (the command, or the file), `state: "run"` | something said or done begins |
@@ -1441,6 +1449,15 @@ folders. It uses the owner record's `name` when the transcript has no title, the
 to the session start time. Reading a verified live conversation with no transcript returns
 `messages: []`, `more: false` and `stamp: "0.0"` until the transcript appears.
 
+Windows treats Claude Code `kind: "bg"` sessions as native hook clients, including when
+`CLAUDE_JOB_DIR` is set. A wake request leaves the text in the outbox for `Stop` or
+`PreToolUse`. SDK chats receive input on stdin and do not consume the CLI queue. Multiple
+live owners disable external controls for that session. While a message is `queued` or
+`sending`, the agent rejects ending or taking over the session. For a managed worker,
+the session record's `jobId` must match the supervisor's live `daemon/roster.json` entry
+for the same session. The agent uses `claude stop <jobId>` and verifies release before
+resuming. A supervisor with a live PTY still owns the session between worker processes.
+
 For Antigravity Desktop, the Windows adapter discovers a local Hub from
 `~/.gemini/antigravity/daemon/hub_*.json`. The record names `pid`, `httpPort`, `httpsPort`,
 `lsVersion` and `csrfToken`. The adapter checks the recorded language-server process and probes the
@@ -1547,16 +1564,16 @@ The Linux agent reads the same three quota sources the Windows program does, and
 - Codex: `account/rateLimits/read` of its app-server, asked at most once in ten minutes, and the `account/rateLimits/updated` push; `primary` and `secondary` are named by their window length (`five_hour`, `seven_day`, or `<minutes>m`).
 - Antigravity CLI: `agy -p /usage --output-format json`, asked at most once in ten minutes where the CLI is installed; the primary Gemini/Neon pool's windows are named `five_hour`/`seven_day`, and every other model pool keeps a short group label so the phone folds them behind a toggle.
 
-The teams' leader prompts carry these numbers (`Rooms`), a member whose windows are exhausted is not given work, and a failure that looks like a quota or rate-limit error fails over by the same patterns as on Windows. Where a tool has said nothing, the leader prompt says its quota is unknown and treats it as normal.
+The descriptions of the task tools carry these numbers, an AI whose windows are exhausted is not picked for work, and a failure that looks like a quota or rate-limit error fails over by the same patterns as on Windows. A tool that has said nothing is treated as unused.
 
 ## Teams on the Linux agent (agent 0.7.1)
 
-The Linux agent carries the same collaboration ways as the Windows program (agent-windows/Teams.cs): a team is `review` (one member writes, another reviews read-only), `lead` (a leader assigns members with `ASSIGN <tool>: <task>` lines and collects the results), or `compare` (candidates each work in their own Git worktree and the owner merges one). It reports `teams` and `teams-v2` in its features, plus one `<tool>-team` feature per tool that can be a member, so the phone offers exactly those tools in the picker. The operations are the same eight (`work_teams`, `work_team_start/stop/resume/remove`, and under `teams-v2` `work_team_say/pick/swap`); state is kept in `teams.json` (0600) in the data folder.
+The Linux agent carries the same collaboration ways as the Windows program (agent-windows/Teams.cs): a team is `review` (one member writes, another reviews read-only), `lead` (a leader gives work out with the task tools and hears each result as it comes; the leader is Claude Code or Codex, the tools offered them here, while a member may be any of the tools below), or `compare` (candidates each work in their own Git worktree and the owner merges one). It reports `teams` and `teams-v2` in its features, plus one `<tool>-team` feature per tool that can be a member, so the phone offers exactly those tools in the picker. The operations are the same eight (`work_teams`, `work_team_start/stop/resume/remove`, and under `teams-v2` `work_team_say/pick/swap`); state is kept in `teams.json` (0600) in the data folder.
 
 Two things differ from the Windows program, and both are about how a member's turn is known to have ended:
 
 - A member whose tool runs in the structured chat mode (Claude Code, Codex) reports the end of its turn itself, with the turn's whole text, the way the Windows program's chats do.
-- Any other member runs in a plain terminal. Its turn is over when its conversation record has gone quiet after growing — quiet for the same span a chain waits (`CHAIN_QUIET`, 45 seconds) — and what it said is the last answer in that record. Quota windows are not read on Linux yet (`Limits` is unset): a member whose reply shows a quota or rate-limit error still fails over by the same patterns, but no leader prompt carries live quota numbers.
+- Any other member runs in a plain terminal. Its turn is over when its conversation record has gone quiet after growing — quiet for the same span a chain waits (`CHAIN_QUIET`, 45 seconds) — and what it said is the last answer in that record. A member of a `lead` task is such a conversation or terminal begun by `delegate_task` (`agent-linux/delegations.py`).
 
 Members are conversations the agent begins in an allowed folder, shown on the phone like any other. `compare` needs Git worktrees and is refused where they cannot be made.
 
@@ -1570,6 +1587,7 @@ Between a computer's page and the app that shows it (`window.RemoteCliNative`):
 - `computer()` returns the name the phone gave this computer; the page says it in the line under its heading.
 - `home()` returns to the list the app was left at. A page that the app opened for one thing calls it when that thing is left without going on to a terminal: `?new=1` (the sheet of a new conversation), `?take=<conversation>` (one conversation's window). A terminal started from there is opened with `&from=bench` and leads back the same way.
 - `forgetCurrent()` confirms and removes the currently opened computer from the phone's saved list without requiring the computer to be online or asking for its password (offered directly on the login screen when a saved computer's session has expired or is no longer used).
+- `copy(text)` puts text on the phone's clipboard and returns whether it did (a promise of it on iOS). It is refused without a recent touch in the app (Android: 8 seconds) and above 300,000 characters. The page asks for it through `window.RemoteCopy(text)` (`web/ui/copy.js`), which falls back on `navigator.clipboard`, and then on a selection copied by the document, as plain-http pages have no `navigator.clipboard`. Nothing reads the clipboard for a page.
 - `pref(name)` / `setPref(name, value)` keep what is the same for every computer: the look, and `newkind` (`app` or `term`), the kind of conversation the owner begins.
 - The app opens a computer's page by links: `?tab=<name>` (that computer's part of a tab), `?project=<name>`, and `?tab=together&do=team|handoff|many|chain|schedule`, which opens that sheet of 协作 at once (`?tab=together&newchain=1` is the same as `do=chain`, from the app of 1.6.1).
 
@@ -1625,7 +1643,7 @@ Windows agents auto-detect installed CLI tools across `claude`, `codex`, `agy`, 
 
 ### Expanded structured chat features (`chat-<tool>`)
 
-In addition to `chat` (Claude Code `stream-json` and Codex `app-server`) and `chat-agy`, Windows agents advertise per-tool structured chat features for every chat-capable tool: `chat-gemini`, `chat-opencode`, `chat-cursor`, `chat-cline`, `chat-kiro`, `chat-copilot`, and `chat-pi`. Viewers and relays gate `form: "chat"` on both `chat` and the tool's `chat-<tool>` feature flag.
+In addition to `chat` (Claude Code `stream-json` and Codex `app-server`) and `chat-agy`, Windows agents advertise per-tool structured chat features for every chat-capable tool, including `chat-omp` for OMP (`omp acp`). Viewers and relays gate `form: "chat"` on both `chat` and the tool's `chat-<tool>` feature flag.
 
 - **ACP dialect engine (`agent-windows/AcpDialects.cs`, `AcpChat.cs`)**: shares one JSON-RPC 2.0 ACP lifecycle across `agy`, `gemini` (`--acp --approval-mode default`, `NO_BROWSER=true`), `opencode` (`acp`, `OPENCODE_CLIENT=acp`, `OPENCODE_ENABLE_QUESTION_TOOL=false`), `cursor` (`--disable-auto-update acp`), `cline` (`--acp`, `CLINE_SESSION_BACKEND_MODE=local`), `kiro` (`acp --agent-engine v3 --auth-method cli`), and `copilot` (`--acp`, scrubbing `COPILOT_ALLOW_ALL` and `COPILOT_ASSISTED_APPROVAL`).
   - Dialects selectively advertise `elicitation.form` (`agy`, `opencode`, `copilot`) and `_meta.kiro.hooks` (`kiro`), translate `elicitation/create` forms and custom requests (`cursor/ask_question`, `cursor/create_plan`, `agy` `interaction_*` questions, `agy.security.warning`) into Remote AI confirmation/choice cards, normalize tool inputs/outputs/exit codes, and map permission config options (`copilot` `allow_all`: `off`/`auto`/`on`).
@@ -1675,10 +1693,11 @@ High-churn activity state is decoupled from heavy project/session payloads acros
 
 Raw command execution output bypasses durable chat transcripts and default thread snapshots so busy builds cannot flood storage or stall every viewer:
 
-- `thread.subscribe` cold snapshots enforce `maxUserTurns=10`, `maxItems=75`, `maxEncodedBytes=1 MiB`, and omit raw command bodies (`output_omitted: true`) and inline file-change diffs.
+- With `recentTurns: true`, a cold `thread.subscribe` or a reset can start at a complete user turn within the latest 75 chat chunks and up to 10 recent turn boundaries. Sequence numbers identify whole chunks. If multiple turns share the boundary chunk, all of them are replayed together. A pending confirmation or a missing safe boundary keeps the full retained stream. The relay sets `reset` when it skips earlier chunks. `first_seq` reports the oldest retained sequence, so only a first chunk later than that sequence offers history paging. Reconnects with a valid `after` continue from that cursor. Other subscribers retain the existing stream behavior. Large command bodies are omitted by default (`output_omitted: true`).
 - `commandOutput.subscribe(terminal, item_id)` streams live output **only while a command row is expanded**, throttled to `100 ms` per frame. Slow subscribers accumulating more than `16 KiB` degrade to a `replace` tail frame and back off to `500 ms`; memory is strictly bounded (`64` active + `16` finished LRU entries).
 - Live thread events coalesce streaming text/thought/step updates over a `50 ms` window with an `8 MiB` / `1,000`-item backpressure cap.
 - `thread.history(terminal, anchor, detach: true)` returns a window around an older ordinal and records skipped rows as a `{"kind":"gap","afterOrdinal","beforeOrdinal","omittedCount"}` seam instead of downloading thousands of intermediate items.
+- `thread.history(terminal, beforeSeq, limit)` reads the retained chunks immediately preceding the exclusive sequence cursor. `beforeSeq` takes precedence over the ordinal `anchor`. The response contains ascending `items` (`seq`, `data`), `has_more` for earlier retained chunks, and `after` for the live tail. Use the first returned `seq` as the next history cursor. The byte limit is applied from the cursor backwards so consecutive pages meet even when output is large.
 
 ### Zero-Trust 0-RTT E2EE v2 (Public & Self-Hosted Relays)
 
@@ -1693,3 +1712,16 @@ Public relay spaces (`/c/<20-hex>/`) and optional self-hosted relays support end
 - `POST /api/git` (and WS RPC `review.*`) adds `review_notes_list`, `review_note_upsert`, `review_note_mark_sent`, and `review_note_delete` scoped by `(project, worktree)` so line/range/whole-file diff and Markdown annotations survive file switches and sync across devices. Editing a sent note clears `sentAt`.
 - Standalone PTY bridge hosts (`agent-linux/pty_host.py`, `remoted/crates/pty-host`) speak `pty-bridge-v1` (`8B` header `[u32be length][u16be opcode][u16be flags]`) with a bounded `4 MiB` UTF-8-safe circular replay buffer, monotonic `CMD_FENCED_WRITE` input barriers, and `CMD_HANDOVER` zero-downtime controller swaps so daemon restarts preserve live PTYs.
 - Native shells (Android, iOS, Windows WebView2) inject `window.RemoteCliShellDescriptor` with declarative `grants` (`native.clipboard`, `native.haptics`, `native.speech.dictation`, `native.fold.hinge`, `native.terminal.keyrail`, etc.) and coordinate double-rAF first-paint splash dismissal (`RemoteCliNative.pagePainted`) plus safe hot-swap gating (`window.RemoteAiConsoleSwapSafe`).
+
+### Windows desktop console lifecycle
+
+Windows hides the WebView2 control on minimize or close to tray. After 750 ms in the background it calls the page's synchronous `window.RemoteAiConsoleIdle()` function. The return value covers both panes and the entire outgoing message queue.
+
+| Return value | Host action |
+| --- | --- |
+| `busy` | Keep the page running during sign-in, upload, sending or queued delivery. |
+| `keep` | Allow suspension but retain the page, including drafts, attachments and other temporary state. |
+| `home` | Allow suspension and restore the overview after disposal. |
+| A terminal ID matching `^[0-9a-f]{32}$` | Allow suspension and restore that live chat after disposal. |
+
+Only closing to the tray starts the two-minute disposal timer. At the deadline the host resumes a suspended page and checks again. It disposes the control only for `home` or a terminal ID, and schedules another check in two minutes for `busy`. A missing function or an unknown result leaves the page running. Bringing the window back cancels pending disposal and refreshes a retained page. A disposed page opens with a fresh login ticket. The saved terminal ID applies only to the same origin when no explicit destination was requested.

@@ -57,6 +57,7 @@ function extractMentionQuery(text: string, caret: number): string | null {
 interface Props {
   /** Drafts are kept per conversation under this key. */
   draftKey: string;
+  terminalDraftKey?: string;
   /** Project name used for `@` file mention autocomplete. */
   project?: string;
   placeholder: string;
@@ -98,7 +99,14 @@ export function Composer(p: Props) {
   useEffect(() => {
     try {
       const fromCrossTab = consoleDraftStore.get(p.draftKey);
-      const saved = fromCrossTab || sessionStorage.getItem(p.draftKey) || '';
+      let saved = fromCrossTab || sessionStorage.getItem(p.draftKey) || '';
+      if (!saved && p.terminalDraftKey && p.terminalDraftKey !== p.draftKey) {
+        saved = consoleDraftStore.get(p.terminalDraftKey) || '';
+        if (saved) {
+          consoleDraftStore.set(p.draftKey, saved);
+          consoleDraftStore.set(p.terminalDraftKey, '');
+        }
+      }
       setText(saved);
       setCaret(saved.length);
     } catch {
@@ -175,6 +183,21 @@ export function Composer(p: Props) {
   useEffect(() => {
     setMenuIdx(0);
   }, [autocomplete.mode === 'none' ? '' : autocomplete.triggerKey, autocomplete.mode === 'none' ? '' : autocomplete.query]);
+
+  const openSuggestions = (trigger: '/' | '@') => {
+    const field = box.current;
+    if (!field) return;
+    const at = field.selectionStart;
+    const prefix = text.slice(0, at);
+    const insert = prefix && !/\s$/.test(prefix) ? ` ${trigger}` : trigger;
+    // Keep selected text and unsent drafts intact when opening the picker.
+    keep(prefix + insert + text.slice(at));
+    const next = at + insert.length;
+    setCaret(next);
+    setDismissedKey(null);
+    field.focus();
+    requestAnimationFrame(() => field.setSelectionRange(next, next));
+  };
 
   const pickAutocomplete = (item: AutocompleteItem) => {
     if (autocomplete.mode === 'none') return;
@@ -293,6 +316,8 @@ export function Composer(p: Props) {
   };
 
   const canSteerNow = Boolean(p.busy && p.canStop && p.onStopAndSend && hasDraft);
+  const shortHint = uploading ? '上传中…' : p.stopping ? '已请求停止' : p.queueMode
+    ? '本轮结束后发送' : p.busy ? '可以继续补充' : '';
   const hintText = uploading
     ? '正在上传附件…'
     : p.stopping
@@ -303,11 +328,12 @@ export function Composer(p: Props) {
           ? 'Enter 加入待发（本轮结束后合并一次发出）'
           : p.busy
             ? '可以继续补充'
-            : 'Enter 发送 · Shift+Enter 换行 · Ctrl+S 暂存 · / 命令 · @ 文件';
+            : 'Enter 发送 · Shift+Enter 换行 · Ctrl+S 暂存';
 
   return (
     <form
       class="composer"
+      data-console-idle={uploading || sending ? 'busy' : hasDraft || stashed ? 'keep' : undefined}
       onSubmit={(e) => {
         e.preventDefault();
         send();
@@ -382,12 +408,13 @@ export function Composer(p: Props) {
             if (!e.ctrlKey && !e.metaKey && !e.altKey) {
               consoleTypingGuard.markTyped();
             }
+            if (e.isComposing || e.keyCode === 229) return;
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !e.shiftKey && !e.altKey) {
               e.preventDefault();
               stashDraft();
               return;
             }
-            if (autocomplete.mode !== 'none' && !e.isComposing) {
+            if (autocomplete.mode !== 'none' && autocomplete.items.length) {
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setMenuIdx((i) => (i + 1) % autocomplete.items.length);
@@ -409,13 +436,12 @@ export function Composer(p: Props) {
                 return;
               }
             }
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || e.altKey) && !e.isComposing && canSteerNow) {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || e.altKey) && canSteerNow) {
               e.preventDefault();
               stopAndSend();
               return;
             }
-            // (Enter that ends an input method's composition is the method's, not a send)
-            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+            if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
               send();
             }
@@ -493,7 +519,16 @@ export function Composer(p: Props) {
                 </button>
               </>
             )}
-            <span class="composer-hint">{hintText}</span>
+            {!p.disabled && !uploading && !sending && (
+              <div class="compose-actions">
+                {!text && <button type="button" aria-label="快捷命令" onClick={() => openSuggestions('/')}>/<span>命令</span></button>}
+                {p.project && <button type="button" aria-label="引用项目文件" onClick={() => openSuggestions('@')}>@<span>文件</span></button>}
+              </div>
+            )}
+            <span class="composer-hint" title={hintText}>
+              <span class="hint-keys">{hintText}</span>
+              <span class="hint-short">{shortHint}</span>
+            </span>
           </div>
           <div class="composer-right">
             {p.tail}

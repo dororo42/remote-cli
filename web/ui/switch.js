@@ -12,8 +12,8 @@
 (() => {
   'use strict';
   const { ui } = window.RemoteSheet, { el } = ui;
-  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi' };
-  const SHORT = { claude: 'Claude', codex: 'Codex', agy: 'Agy', gemini: 'Gemini', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro', copilot: 'Copilot', pi: 'Pi' };
+  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', pi: 'Pi', omp: 'OMP' };
+  const SHORT = { claude: 'Claude', codex: 'Codex', agy: 'Agy', gemini: 'Gemini', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro', copilot: 'Copilot', pi: 'Pi', omp: 'OMP' };
   const iconOf = tool => ['claude', 'codex', 'agy'].includes(tool) ? tool : 'spark';
   const tint = tool => ['claude', 'agy'].includes(tool) ? tool : 'codex';
 
@@ -32,7 +32,7 @@
         if (!state.asked) {
           state.asked = true;
           work.ensure().then(() => work.member(conv.terminal)).then(member => { state.member = member; }, () => { state.member = null; }).then(p.refresh);
-          window.RemoteRestart.models(work).then(found => { state.catalog = found; p.refresh(); });
+          window.RemoteRestart.models(work, true).then(found => { state.catalog = found; p.refresh(); });
         }
         if (state.member === undefined) { p.body.append(ui.loading(), ui.loading()); return; }
         const catalog = state.catalog || null;

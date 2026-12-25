@@ -178,7 +178,7 @@ public static class PeersCheck {
         }
 
         // 3. In-chat collaboration promotion (`start_collaboration`): listed when CollabHooks allows it, requires
-        //    explicit phone confirmation, defaults to lead + auto_roster + free rounds, and works even on single-tool hosts.
+        //    explicit phone confirmation, defaults to lead + auto_roster, and works even on single-tool hosts.
         string pipe2 = Peers.PipeName(root + "-collab");
         bool canPromote = true;
         bool confirmAnswer = false;
@@ -193,7 +193,7 @@ public static class PeersCheck {
             Promote = (tid, item) => {
                 promotedItem = item;
                 canPromote = false;
-                return new Peers.CollabStarted { TeamId = "aabbccddeeff00112233445566778899", Prompt = "【对话已转为协作任务】请输出 ASSIGN" };
+                return new Peers.CollabStarted { TeamId = "aabbccddeeff00112233445566778899", Prompt = "【对话已转为协作任务】你担任领队" };
             }
         };
         // Single-tool host (only claude installed): ask_ai omitted, start_collaboration still offered!
@@ -220,10 +220,10 @@ public static class PeersCheck {
                             { "name", Peers.CollabToolName },
                             { "arguments", new Dictionary<string, object> { { "goal", "重构导出模块" }, { "context", "已确认保持 CSV 字段顺序不变" } } } } } }), out isErr2);
                     Require(isErr2 && denied.Contains("拒绝") && promotedItem == null, "denied confirmation blocks promotion: " + denied);
-                    Require(lastConfirmTitle.Contains("转为协作") && lastConfirmDetail.Contains("分工协作（自动组队 · 自由轮数）") && lastConfirmDetail.Contains("重构导出模块"),
+                    Require(lastConfirmTitle.Contains("转为协作") && lastConfirmDetail.Contains("分工协作（自动组队）") && lastConfirmDetail.Contains("重构导出模块"),
                         "confirmation card shows clear Chinese defaults: " + lastConfirmDetail);
 
-                    // Allowed confirmation -> Promote called with defaults (lead, auto_roster=true, rounds=0)
+                    // Allowed confirmation -> Promote called with defaults (lead, auto_roster=true)
                     confirmAnswer = true;
                     string allowed = CallText(Rpc(bridge2, new Dictionary<string, object> {
                         { "jsonrpc", "2.0" }, { "id", 4 }, { "method", "tools/call" },
@@ -232,8 +232,8 @@ public static class PeersCheck {
                             { "arguments", new Dictionary<string, object> { { "goal", "重构导出模块" }, { "context", "已确认保持 CSV 字段顺序不变" } } } } } }), out isErr2);
                     Require(!isErr2 && allowed.Contains("对话已转为协作任务") && promotedItem != null, "allowed confirmation promotes chat: " + allowed);
                     Require(Text(promotedItem, "mode") == "lead" && true.Equals(At(promotedItem, "auto_roster"))
-                        && Convert.ToInt32(At(promotedItem, "rounds")) == 0 && Text(promotedItem, "context").Contains("CSV"),
-                        "default promotion uses lead + auto_roster + free rounds + context");
+                        && At(promotedItem, "rounds") == null && Text(promotedItem, "context").Contains("CSV"),
+                        "default promotion uses lead + auto_roster + context");
 
                     // After promotion, CanPromote returns false so start_collaboration disappears from tools/list
                     var listAfter = Rpc(bridge2, new Dictionary<string, object> { { "jsonrpc", "2.0" }, { "id", 5 }, { "method", "tools/list" } });
@@ -244,6 +244,24 @@ public static class PeersCheck {
                     try { bridge2.StandardInput.Close(); } catch { }
                     if (!bridge2.WaitForExit(3000)) try { bridge2.Kill(); } catch { }
                 }
+            }
+        }
+
+        canPromote = true;
+        using (var panelPeers = new Peers(Peers.PipeName(root + "-panel"), t => launchers.ContainsKey(t) ? launchers[t] : null, quotas, mcpDir, selfExe, 20, hooks))
+        using (var seat = panelPeers.Offer("claude", workDir, "term-1", "demo-proj"))
+        using (var bridge = Process.Start(new ProcessStartInfo(seat.Command, String.Join(" ", seat.Args.Select(a => "\"" + a + "\""))) {
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+            StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false) })) {
+            try {
+                Rpc(bridge, new { jsonrpc = "2.0", id = 1, method = "initialize", @params = new { protocolVersion = "2025-11-25" } });
+                Call(bridge, Peers.CollabToolName, new { mode = "panel", goal = "核对稿件", members = new[] { "codex", "agy" }, rounds = 5 });
+                Require(lastConfirmDetail.Contains("会审") && lastConfirmDetail.Contains("只读") && lastConfirmDetail.Contains("5 轮")
+                    && Text(promotedItem, "mode") == "panel" && ((string[])At(promotedItem, "tools")).SequenceEqual(new[] { "claude", "codex", "agy" }),
+                    "panel shows roles before promotion, preserving the editor and reviewers");
+            } finally {
+                bridge.StandardInput.Close();
+                if (!bridge.WaitForExit(3000)) bridge.Kill();
             }
         }
 
