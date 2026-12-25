@@ -7,7 +7,7 @@ on:
     branches: [main]
     # The installer embeds the relay and web sources too: a change to either
     # must rebuild it, otherwise the artifact installs yesterday's pages.
-    paths: ["agent-windows/**", "relay/**", "web/**", "tools/package_windows.py", ".github/workflows/windows-build.yml"]
+    paths: ["agent-windows/**", "relay/**", "web/**", "web-app/**", "tools/package_windows.py", ".github/workflows/windows-build.yml"]
   workflow_dispatch:
 
 permissions:
@@ -18,6 +18,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Install the console build dependencies
+        run: npm ci --prefix web-app
       - name: Build the installer
         run: python tools/package_windows.py
       - name: Verify the installer matches the sources
