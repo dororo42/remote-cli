@@ -14,7 +14,7 @@
 ## Current Handoff
 
 - Latest: `handoffs/2026-10-25-180849-upstream-merged-sync/HANDOFF.md`
-- Branch: main @ c4813e1 (upstream v1.39.1 merged)
-- Status: [TODO: 进行中 / 等待决策 / …]
+- Branch: linux-session-takeover @ 56556f3 (upstream v2.4.3 merged, production synced)
+- Status: 已对齐上游 v2.4.3，CI 全绿；android6 维持 minSdk23 自用分支
 
 任何 agent 开始工作前，先读上面的 HANDOFF.md。这份指针由 orbital_handoff 维护，手工交接时请同步更新。
