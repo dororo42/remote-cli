@@ -1,21 +1,23 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import * as act from '../runtime/actions';
-import { terminalEmbedUrl } from '../runtime/api';
-import { chatOutbox, usePending } from '../runtime/chatOutbox';
+import { terminalEmbedUrl, terminalOp } from '../runtime/api';
+import { canSteer, chatOutbox, usePending } from '../runtime/chatOutbox';
 import { buildConversationOutline } from '../runtime/composerHelpers';
+import { isQuotaErrorText, pickHealthyPeerTool, remainingLabel, summarizeToolQuota } from '../runtime/quota';
 import { normalizeMs } from '../runtime/time';
+import { taskMessages } from '../runtime/taskMessages';
 import { canAutoTakeOver, canReopen, canRestart, canSay, canStop, canTakeOver, type Thread } from '../runtime/threads';
 import { useConversation } from '../runtime/useConversation';
 import { modalOpen } from '../runtime/useModal';
-import { consoleDraftStore, useStableCallback } from '../runtime/uiPrimitives';
-import { toolBadgeStyle, toolLabel, toolMeta, type ChatMessageItem, type DeviceInfo } from '../runtime/types';
+import { useStableCallback } from '../runtime/uiPrimitives';
+import { toolPolicy, toolBadgeStyle, toolLabel, toolMeta, type ChatMessageItem, type DeviceInfo } from '../runtime/types';
 import { BranchMenu } from './BranchMenu';
 import { Composer } from './Composer';
 import { PagedGrid } from './PagedGrid';
 import { Dots } from './Sidebar';
 import { VirtualTimeline } from './VirtualTimeline';
 import { ToolSwitch, type PendingSwitch } from './ToolSwitch';
-import { RunStatus, workingLabel } from './RunStatus';
+import { Elapsed, RunStatus, workingLabel } from './RunStatus';
 
 export type ActivityLevel = 'all' | 'key' | 'compact' | 'zen';
 
@@ -55,6 +57,7 @@ interface Props {
   onDraftDirtyChange?: (dirty: boolean) => void;
   onTurnSettled?: () => void;
   onMenu: (e: MouseEvent) => void;
+  onCollaborate?: () => void;
   onReopen: (to: 'chat' | 'screen') => Promise<void>;
   onRestart?: () => Promise<void>;
   onTakeOver: (text?: string) => Promise<void>;
@@ -80,13 +83,20 @@ export function ThreadView(p: Props) {
   const pending = usePending(t.terminal?.id || '', conv.messages);
   const queued = t.record?.queued || [];
   const livePhase = t.runtime === 'chat' ? conv.phase : null;
+  const hasPendingAsk =
+    t.needs === 'confirm' ||
+    Boolean(t.terminal?.ask?.trim()) ||
+    Boolean(t.record?.ask) ||
+    conv.messages.some((m) => m.role === 'ask' && m.status !== 'done');
   const phase =
     t.runtime === 'idle'
       ? t.needs === 'failed'
         ? 'failed'
         : 'ended'
-      : livePhase?.state ||
-        (t.needs === 'confirm' ? 'confirm' : t.terminal?.state === 'starting' ? 'starting' : t.busy ? 'busy' : 'idle');
+      : hasPendingAsk
+        ? 'confirm'
+        : livePhase?.state ||
+          (t.terminal?.state === 'starting' ? 'starting' : t.busy ? 'busy' : 'idle');
   const since = normalizeMs(t.runtime === 'elsewhere' ? conv.asked : livePhase?.at || t.terminal?.phase_at);
   const working = phase === 'busy';
 
@@ -97,13 +107,15 @@ export function ThreadView(p: Props) {
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
   const [jump, setJump] = useState<{ index: number; nonce: number } | null>(null);
+  const [limitPanel, setLimitPanel] = useState(0);
+  const [limitBusy, setLimitBusy] = useState(false);
   const [switching, setSwitching] = useState('');
   const [restarting, setRestarting] = useState(false);
   const [problem, setProblem] = useState('');
-  const [stoppingNow, setStoppingNow] = useState(false);
+  const stoppingNow = chatOutbox.isStopping(t.terminal?.id || '');
   const [flushingNow, setFlushingNow] = useState(false);
   const [recallInsert, setRecallInsert] = useState<{ nonce: number; text: string; mode?: 'cite' | 'return' } | null>(null);
-  const [editingPending, setEditingPending] = useState<{ id: string; text: string; pictures: string[]; group: 'waiting' | 'paused' } | null>(null);
+  const [editingPending, setEditingPending] = useState<{ id: string; text: string; pictures: string[] } | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<PendingSwitch | null>(null);
   const [workerDockOpen, setWorkerDockOpen] = useState(false);
   const owner = useRef<HTMLElement>(null);
@@ -127,7 +139,6 @@ export function ThreadView(p: Props) {
     setActivityLevel('all');
     setQuery('');
     setProblem('');
-    setStoppingNow(false);
     setRecallInsert(null);
     setEditingPending(null);
     setPendingSwitch(null);
@@ -140,9 +151,6 @@ export function ThreadView(p: Props) {
     prevPhaseRef.current = phase;
     if ((prev === 'busy' || prev === 'starting') && (phase === 'idle' || phase === 'ended')) {
       p.onTurnSettled?.();
-    }
-    if (phase === 'idle' || phase === 'ended' || phase === 'failed') {
-      setStoppingNow(false);
     }
   }, [phase]);
 
@@ -159,18 +167,9 @@ export function ThreadView(p: Props) {
     }
   }, [pending, editingPending]);
 
-  // Automatically merge & send accumulated waiting messages in one turn as soon as the current turn ends.
-  useEffect(() => {
-    if (t.runtime !== 'chat' || !t.terminal || phase !== 'idle') return;
-    if (editingPending) return; // Don't steal a waiting entry while the user is actively editing it!
-    if (!chatOutbox.hasWaiting(t.terminal.id)) return;
-    chatOutbox
-      .flush(t, ['waiting'])
-      .then((flushed) => {
-        if (flushed) p.onChanged();
-      })
-      .catch((err: any) => setProblem(err?.message || '合并发送待发消息失败'));
-  }, [t.key, t.runtime, t.terminal?.id, phase, waitingPending.length, editingPending]);
+  useLayoutEffect(() => {
+    if (editingPending && t.terminal) return chatOutbox.edit(t.terminal.id);
+  }, [t.terminal?.id, editingPending?.id]);
 
   const quote = useStableCallback((text: string) =>
     setRecallInsert({ nonce: Date.now(), text: text.trim().replace(/^/gm, '> ') + '\n\n', mode: 'return' }),
@@ -222,8 +221,8 @@ export function ThreadView(p: Props) {
 
   const displayLevel = searching && query.trim() ? 'all' : activityLevel;
   const displayedMessages = useMemo(
-    () => filterByActivity(conv.messages, displayLevel),
-    [conv.messages, displayLevel],
+    () => filterByActivity(taskMessages(conv.messages, p.childTasks || []), displayLevel),
+    [conv.messages, displayLevel, p.childTasks],
   );
   const hasFilterableSteps = useMemo(
     () => conv.messages.some((m) => m.role === 'tool' || m.role === 'thought' || m.role === 'note'),
@@ -285,6 +284,42 @@ export function ThreadView(p: Props) {
   const waitingChildConfirm = childTasks.find((c) => c.needs === 'confirm') || null;
   const activeChildCount = childTasks.filter((c) => c.busy || c.needs === 'confirm').length;
 
+  const latestError = useMemo(() => {
+    for (let i = conv.messages.length - 1; i >= 0; i--) {
+      const m = conv.messages[i];
+      if (m.role === 'user') return null;
+      if (m.role === 'error') return m;
+    }
+    return null;
+  }, [conv.messages]);
+  const modernLimit = p.features.includes('limit-handover');
+  const individual = t.runtime === 'chat' && t.project && !t.team && !t.terminal?.parent && !t.terminal?.task;
+  const limit = modernLimit && individual ? t.terminal?.limit : undefined;
+  const limitDisabled = limitBusy || !p.device?.online;
+  const limitAction = async (choice: string, tool = '', model = '', effort = '') => {
+    if (!limit || limitDisabled) return;
+    setLimitBusy(true);
+    setProblem('');
+    try {
+      await terminalOp(choice === 'stop' ? { action: 'stop', run: limit.run, terminal: t.terminal!.id }
+        : { action: 'limit', run: limit.run, terminal: t.terminal!.id, choice,
+        ...(choice === 'switch' ? { tool, model, effort } : {}) });
+      setPendingSwitch(null);
+      p.onChanged();
+    } catch (err: any) {
+      setProblem(err?.message || '没有完成，请重试');
+    } finally {
+      setLimitBusy(false);
+    }
+  };
+  const quotaHit = useMemo(() => {
+    if (!latestError || !isQuotaErrorText(latestError.text, latestError.failureKind)) return null;
+    const raw = (p.device?.quotas || []).find((q) => q.tool === t.tool);
+    const summary = raw ? summarizeToolQuota(raw) : null;
+    const peer = pickHealthyPeerTool(t.tool, p.device);
+    return { summary, peer };
+  }, [latestError, p.device, t.tool]);
+
   const switchTo = async (to: 'chat' | 'screen') => {
     if (switching) return;
     setSwitching(to);
@@ -326,27 +361,17 @@ export function ThreadView(p: Props) {
       </div>
     ) : null;
 
-  const composerDisabled = !say.ok && !autoTakeOver ? say.why : '';
+  const composerDisabled = limit?.state === 'switching' ? '正在转交，请稍候' : !say.ok && !autoTakeOver ? say.why : '';
   const canStopChat = stop.ok || t.runtime === 'chat';
-  const queueMode = t.runtime === 'chat' && (working || phase === 'starting') && !stoppingNow;
-
-  const stopIgnoringIdle = async () => {
-    try {
-      await act.stop(t);
-    } catch (err: any) {
-      const msg = String(err?.message || '');
-      if (!msg.includes('没有在执行') && !msg.includes('已结束')) throw err;
-    }
-  };
+  const queueMode = t.runtime === 'chat' && (phase === 'starting' || (working && !canSteer(t)));
 
   const stopAndFlushWaiting = async () => {
     if (!t.terminal || flushingNow || waitingPending.length === 0) return;
     setFlushingNow(true);
     setProblem('');
-    setStoppingNow(true);
     try {
-      if (working) await stopIgnoringIdle();
-      await chatOutbox.flush(t, ['waiting']);
+      if (working) await chatOutbox.interrupt(t, 'batch');
+      else await chatOutbox.flush(t);
       p.onChanged();
     } catch (err: any) {
       setProblem(err?.message || '停止并发送失败');
@@ -369,19 +394,89 @@ export function ThreadView(p: Props) {
     }
   };
 
-  const startEditPending = (id: string, text: string, pictures: string[], group: 'waiting' | 'paused') => {
-    setEditingPending({ id, text, pictures, group });
+  const manageQueued = async (message?: string) => {
+    setFlushingNow(true);
+    setProblem('');
+    try {
+      await act.manageQueued(t, message);
+      p.onChanged();
+    } catch (err: any) {
+      setProblem(err?.message || '未能更新电脑端的待发消息');
+    } finally {
+      setFlushingNow(false);
+    }
   };
+
+  const pendingEditor = useRef<HTMLTextAreaElement>(null);
+  const editedId = useRef('');
+  useLayoutEffect(() => {
+    if (editingPending) pendingEditor.current?.focus();
+    else if (editedId.current) {
+      const buttons = owner.current?.querySelectorAll<HTMLButtonElement>('[data-edit-id]');
+      Array.from(buttons || []).find(button => button.dataset.editId === editedId.current)?.focus();
+    }
+    editedId.current = editingPending?.id || '';
+  }, [editingPending?.id]);
 
   const commitEditPending = () => {
     if (!editingPending || !t.terminal) return;
     const nextText = editingPending.text.trim();
-    chatOutbox.remove(new Set([editingPending.id]));
     if (nextText || editingPending.pictures.length > 0) {
-      chatOutbox.enqueue(t.terminal.id, nextText, editingPending.pictures);
-    }
+      chatOutbox.update(editingPending.id, nextText);
+    } else chatOutbox.remove(new Set([editingPending.id]));
     setEditingPending(null);
   };
+
+  const pendingList = (items: typeof pending, group: 'waiting' | 'paused') => (
+    <ul class="pending-list">
+      {items.map((m, idx) => (
+        <li key={m.id}>
+          <span class="pending-idx">{idx + 1}</span>
+          {editingPending?.id === m.id ? (
+            <span class="pending-edit-slot">
+              <textarea
+                ref={pendingEditor}
+                aria-label={`编辑第 ${idx + 1} 条${group === 'waiting' ? '待发送' : '已暂停'}消息`}
+                rows={2}
+                value={editingPending.text}
+                onInput={(e) => setEditingPending((prev) => (prev ? { ...prev, text: (e.target as HTMLTextAreaElement).value } : null))}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                    e.preventDefault();
+                    commitEditPending();
+                  } else if (e.key === 'Escape' && !e.isComposing) {
+                    e.stopPropagation();
+                    setEditingPending(null);
+                  }
+                }}
+              />
+              <button type="button" class="link-btn" onClick={commitEditPending}>保存</button>
+              <button type="button" class="link-btn" onClick={() => setEditingPending(null)}>取消</button>
+            </span>
+          ) : (
+            <>
+              <span class="pending-text">
+                {[m.text, ...m.pictures.map((path) => path.split('/').pop())].filter(Boolean).join(' · ')}
+              </span>
+              <button type="button" class="link-btn" data-edit-id={m.id}
+                onClick={() => setEditingPending({ id: m.id, text: m.text, pictures: m.pictures })}>
+                编辑
+              </button>
+              <button
+                type="button"
+                class="pending-del"
+                title="移除这条待发送消息"
+                aria-label="移除"
+                onClick={() => chatOutbox.remove(new Set([m.id]))}
+              >
+                ×
+              </button>
+            </>
+          )}
+        </li>
+      ))}
+    </ul>
+  );
 
   const workingMode = livePhase ? livePhase.workingMode : t.terminal?.working_mode;
   const isStale = Boolean(t.terminal?.stale);
@@ -519,6 +614,12 @@ export function ThreadView(p: Props) {
                   </svg>
                 </button>
               )}
+              {p.onCollaborate && (
+                <button type="button" class="btn quiet small head-secondary promote-btn" onClick={p.onCollaborate}
+                  title={t.team ? '打开所属协作任务' : '保留当前对话，邀请其他 AI 会审、写审或分工'}>
+                  {t.team ? '查看协作' : '转为协作'}
+                </button>
+              )}
               {p.onRestart && (t.runtime === 'chat' || t.runtime === 'screen') && (
                 <button
                   type="button"
@@ -571,13 +672,17 @@ export function ThreadView(p: Props) {
         </div>
       </header>
 
-      {waitingChildConfirm && waitingChildConfirm.terminal && (
+      {t.child && <div class="banner">
+        <span>{t.parentThread ? `属于：${t.parentThread.title}` : '历史子任务'}</span>
+        {t.parentThread && <button type="button" class="link-btn" onClick={() => p.onOpenTerminal(t.parentThread!.key)}>返回主对话</button>}
+      </div>}
+      {waitingChildConfirm && (
         <div class="banner bad security-surface" data-security-surface="1">
           <span>子任务“{waitingChildConfirm.title}”正在等待确认</span>
           <button
             type="button"
             class="primary-btn compact"
-            onClick={() => p.onOpenTerminal(waitingChildConfirm.terminal!.id)}
+            onClick={() => p.onOpenTerminal(waitingChildConfirm.key)}
           >
             前往确认
           </button>
@@ -598,6 +703,9 @@ export function ThreadView(p: Props) {
           <input
             ref={searchBox}
             type="search"
+            autoComplete="off"
+            autocapitalize="off"
+            spellcheck={false}
             placeholder="在这段对话里查找"
             value={query}
             aria-label="在这段对话里查找"
@@ -680,6 +788,7 @@ export function ThreadView(p: Props) {
               <button
                 type="button"
                 class={`worker-dock-pill${waitingChildConfirm ? ' is-alert' : ''}`}
+                aria-expanded={workerDockOpen}
                 onClick={() => setWorkerDockOpen((v) => !v)}
               >
                 <span>子任务 {childTasks.length}</span>
@@ -693,18 +802,58 @@ export function ThreadView(p: Props) {
                       key={ct.key}
                       type="button"
                       class="worker-dock-item"
-                      onClick={() => ct.terminal && p.onOpenTerminal(ct.terminal.id)}
+                      onClick={() => p.onOpenTerminal(ct.key)}
                     >
                       <span class="tool-mark tiny" style={toolBadgeStyle(ct.tool)}>
                         {toolMeta(ct.tool).mono}
                       </span>
                       <span class="wd-title">{ct.title}</span>
                       <span class={`wd-state${ct.needs === 'confirm' ? ' is-bad' : ''}`}>
-                        {ct.needs === 'confirm' ? '待确认' : ct.busy ? '运行中' : '已结束'}
+                        {ct.needs === 'confirm' ? '待确认' : ct.busy ? <>运行中 <Elapsed since={normalizeMs(ct.terminal?.phase_at || ct.terminal?.created)} /></>
+                          : ct.terminal?.outcome === 'failed' ? '未完成' : ct.terminal?.outcome === 'stopped' ? '已停止'
+                          : ct.terminal?.outcome === 'done' ? '已完成' : '已结束'}
                       </span>
                     </button>
                   ))}
                 </div>
+              )}
+            </div>
+          )}
+          {limit && <div class="quota-recovery-banner limit-notice" data-limit={limit.state} role="status">
+            <strong>{toolPolicy.limitText(limit, toolLabel)}</strong>
+            <div class="limit-actions">
+            {limit.state === 'switching' ? <button class="btn quiet small" data-choice="stop" disabled={limitDisabled}
+              onClick={() => limitAction('stop')}>停止转交</button> : limit.state === 'waiting' ? <button class="btn quiet small" data-choice="cancel" disabled={limitDisabled}
+              onClick={() => limitAction('cancel')}>取消</button> : <>
+              {limit.suggest && toolPolicy.automatic(p.device, limit.suggest) && <button class="btn primary small" data-choice="switch"
+                disabled={limitDisabled || working} onClick={() => limitAction('switch', limit.suggest)}>
+                交给 {toolLabel(limit.suggest)}（剩 {remainingLabel(limit.remaining)}）</button>}
+              <button class="btn quiet small" data-choice="other" disabled={limitDisabled || working}
+                onClick={() => setLimitPanel(n => n + 1)}>选其他 AI 或模型</button>
+              {limit.resets * 1000 > Date.now() && <button class="btn quiet small" data-choice="wait" disabled={limitDisabled || working}
+                onClick={() => limitAction('wait')}>重置后继续</button>}
+            </>}
+            </div>
+          </div>}
+          {!modernLimit && !t.team && t.project && !t.terminal?.parent && !t.terminal?.task && quotaHit && !pendingSwitch && (
+            <div class="quota-recovery-banner" role="status">
+              <span class="qrb-text">
+                <strong>{toolLabel(t.tool)} 额度受限</strong>
+                <span>
+                  {quotaHit.summary?.resetText ? ` · ${quotaHit.summary.resetText}` : ''}
+                  {quotaHit.peer
+                    ? ` · 可无缝换用 ${quotaHit.peer.label}${quotaHit.peer.remaining !== null ? `（剩余${remainingLabel(quotaHit.peer.remaining)}）` : ''}继续`
+                    : ''}
+                </span>
+              </span>
+              {quotaHit.peer && t.session && !t.terminal?.empty && p.features.includes('handover') && !working && (
+                <button
+                  type="button"
+                  class="btn primary small"
+                  onClick={() => setPendingSwitch({ tool: quotaHit.peer!.tool, model: '', effort: '' })}
+                >
+                  换用 {quotaHit.peer.label}
+                </button>
               )}
             </div>
           )}
@@ -721,12 +870,12 @@ export function ThreadView(p: Props) {
                       </span>
                       <span class="pending-acts">
                         {working && canStopChat && (
-                          <button type="button" class="pending-act primary" disabled={flushingNow} onClick={stopAndFlushWaiting}>
+                          <button type="button" class="pending-act primary" disabled={flushingNow || stoppingNow || !!editingPending} onClick={stopAndFlushWaiting}>
                             {flushingNow ? '正在发送…' : waitingPending.length > 1 ? '停止并合并发送' : '停止并立即发送'}
                           </button>
                         )}
                         {!working && phase === 'idle' && (
-                          <button type="button" class="pending-act primary" disabled={flushingNow} onClick={stopAndFlushWaiting}>
+                          <button type="button" class="pending-act primary" disabled={flushingNow || stoppingNow || !!editingPending} onClick={stopAndFlushWaiting}>
                             {waitingPending.length > 1 ? '立即合并发送' : '立即发出'}
                           </button>
                         )}
@@ -740,50 +889,7 @@ export function ThreadView(p: Props) {
                         </button>
                       </span>
                     </div>
-                    <ul class="pending-list">
-                      {waitingPending.map((m, idx) => (
-                        <li key={m.id}>
-                          <span class="pending-idx">{idx + 1}</span>
-                          {editingPending?.id === m.id ? (
-                            <span class="pending-edit-slot">
-                              <textarea
-                                rows={2}
-                                value={editingPending.text}
-                                onInput={(e) => setEditingPending((prev) => (prev ? { ...prev, text: (e.target as HTMLTextAreaElement).value } : null))}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-                                    e.preventDefault();
-                                    commitEditPending();
-                                  } else if (e.key === 'Escape') {
-                                    setEditingPending(null);
-                                  }
-                                }}
-                              />
-                              <button type="button" class="link-btn" onClick={commitEditPending}>保存</button>
-                              <button type="button" class="link-btn" onClick={() => setEditingPending(null)}>取消</button>
-                            </span>
-                          ) : (
-                            <>
-                              <span class="pending-text">
-                                {[m.text, ...m.pictures.map((path) => path.split('/').pop())].filter(Boolean).join(' · ')}
-                              </span>
-                              <button type="button" class="link-btn" onClick={() => startEditPending(m.id, m.text, m.pictures, 'waiting')}>
-                                编辑
-                              </button>
-                              <button
-                                type="button"
-                                class="pending-del"
-                                title="移除这条待发送消息"
-                                aria-label="移除"
-                                onClick={() => chatOutbox.remove(new Set([m.id]))}
-                              >
-                                ×
-                              </button>
-                            </>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
+                    {pendingList(waitingPending, 'waiting')}
                   </div>
                 )}
 
@@ -798,7 +904,7 @@ export function ThreadView(p: Props) {
                         <button
                           type="button"
                           class="pending-act primary"
-                          disabled={flushingNow || working || phase === 'confirm'}
+                          disabled={flushingNow || stoppingNow || !!editingPending || t.runtime !== 'chat' || phase !== 'idle'}
                           onClick={flushPaused}
                         >
                           {pausedPending.length > 1 ? '合并发送' : '立即发送'}
@@ -813,50 +919,7 @@ export function ThreadView(p: Props) {
                         </button>
                       </span>
                     </div>
-                    <ul class="pending-list">
-                      {pausedPending.map((m, idx) => (
-                        <li key={m.id}>
-                          <span class="pending-idx">{idx + 1}</span>
-                          {editingPending?.id === m.id ? (
-                            <span class="pending-edit-slot">
-                              <textarea
-                                rows={2}
-                                value={editingPending.text}
-                                onInput={(e) => setEditingPending((prev) => (prev ? { ...prev, text: (e.target as HTMLTextAreaElement).value } : null))}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
-                                    e.preventDefault();
-                                    commitEditPending();
-                                  } else if (e.key === 'Escape') {
-                                    setEditingPending(null);
-                                  }
-                                }}
-                              />
-                              <button type="button" class="link-btn" onClick={commitEditPending}>保存</button>
-                              <button type="button" class="link-btn" onClick={() => setEditingPending(null)}>取消</button>
-                            </span>
-                          ) : (
-                            <>
-                              <span class="pending-text">
-                                {[m.text, ...m.pictures.map((path) => path.split('/').pop())].filter(Boolean).join(' · ')}
-                              </span>
-                              <button type="button" class="link-btn" onClick={() => startEditPending(m.id, m.text, m.pictures, 'paused')}>
-                                编辑
-                              </button>
-                              <button
-                                type="button"
-                                class="pending-del"
-                                title="移除这条待发送消息"
-                                aria-label="移除"
-                                onClick={() => chatOutbox.remove(new Set([m.id]))}
-                              >
-                                ×
-                              </button>
-                            </>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
+                    {pendingList(pausedPending, 'paused')}
                   </div>
                 )}
 
@@ -864,18 +927,49 @@ export function ThreadView(p: Props) {
                   <ul class="pending-list">
                     {queued.map((m) => (
                       <li key={m.id}>
-                        <strong>{({ queued: '待发送', paused: '已暂停发送', sending: '发送中' })[m.state]}</strong>
+                        <strong>{m.state === 'queued' && !t.record?.live ? '等待原会话重新打开' :
+                          ({ queued: '等待原工具接收', paused: '已暂停发送', sending: '发送中' })[m.state]}</strong>
                         <span class="pending-text">{m.text}</span>
+                        {m.state !== 'sending' && p.features.includes('outbox') && (
+                          <button type="button" class="link-btn" disabled={flushingNow} onClick={() => manageQueued(m.id)}>撤回</button>
+                        )}
                       </li>
                     ))}
+                    {queued.some(m => m.state === 'paused') && t.record?.live && p.features.includes('outbox') && (
+                      <li><button type="button" class="link-btn" disabled={flushingNow} onClick={() => manageQueued()}>继续发送已暂停的消息</button></li>
+                    )}
                     {inflightPending.map((m) => {
                       const unknown = m.state === 'unknown' || t.runtime !== 'chat';
                       return (
                         <li key={m.id}>
-                          <strong>{unknown ? '送达结果未知' : m.state === 'sending' ? '正在提交' : '已提交，等待接收'}</strong>
+                          <strong>{unknown ? '送达结果未知' : m.state === 'sending' ? '正在提交'
+                            : workingMode === 'compacting' ? '已提交，等待压缩完成' : '已提交，等待回执'}
+                            {!unknown && <> · <Elapsed since={m.createdAt || 0} /></>}
+                          </strong>
                           <span class="pending-text">
                             {[m.text, ...m.pictures.map((path) => path.split('/').pop())].filter(Boolean).join(' · ')}
                           </span>
+                          {unknown && t.runtime === 'chat' && t.terminal && (
+                            <button
+                              type="button"
+                              class="link-btn"
+                              disabled={flushingNow}
+                              onClick={async () => {
+                                setFlushingNow(true);
+                                setProblem('');
+                                try {
+                                  await chatOutbox.retryUnknown(t, m.id);
+                                  p.onChanged();
+                                } catch (err: any) {
+                                  setProblem(err?.message || '重试发送失败');
+                                } finally {
+                                  setFlushingNow(false);
+                                }
+                              }}
+                            >
+                              安全重试
+                            </button>
+                          )}
                           {unknown && (
                             <button type="button" class="link-btn" onClick={() => chatOutbox.remove(new Set([m.id]))}>
                               已核对
@@ -915,39 +1009,37 @@ export function ThreadView(p: Props) {
                   : t.runtime === 'idle'
                     ? `接着这段对话说点什么，${toolLabel(t.tool)} 会在这里继续`
                     : stoppingNow
-                      ? '输入新指令，发送后会立即执行'
+                      ? '正在停止当前轮…'
                       : working
-                        ? '补充要求（可多条累计，或点“停止并发送”立即执行）'
+                        ? queueMode ? '输入下一轮要求，本轮结束后合并发送' : '直接发送补充要求，或选择“加入待发”留到下一轮'
                         : '说点什么'
             }
             key={t.key}
             allowFiles={p.features.includes('file-attachments')}
             attachmentDir={p.features.includes('attachments') && t.runtime === 'chat' && t.project && !pendingSwitch ? t.project : ''}
             onDraftDirtyChange={p.onDraftDirtyChange}
-            tail={
+            delivered={id => pending.some(m => m.id === id && m.state === 'sent') ||
+              conv.messages.some(m => m.role === 'user' && (m.op === id || m.ops?.includes(id)))}
+            tail={(sending) => (
               <ToolSwitch
                 thread={t}
                 device={p.device}
-                blocked={working || phase === 'confirm' || phase === 'starting' || pending.length > 0 || queued.length > 0}
+                limitPanel={limitPanel}
+                onLimitSwitch={limit && limit.state !== 'switching' ? (tool, model, effort) => limitAction('switch', tool, model, effort) : undefined}
+                blocked={limit?.state === 'switching' || sending || working || phase === 'confirm' || (phase === 'starting' && t.terminal?.empty === false) || pending.length > 0 || queued.length > 0}
                 pending={pendingSwitch}
                 onStageSwitch={setPendingSwitch}
-                onChanged={(replacement) => {
-                  if (!replacement) return p.onChanged();
-                  const key = `rcli-draft:${t.key}`;
-                  const draft = consoleDraftStore.get(key);
-                  if (draft) consoleDraftStore.set(`rcli-draft:t:${replacement}`, draft);
-                  p.onModelReplacement(replacement);
-                }}
+                onChanged={replacement => replacement ? p.onModelReplacement(replacement) : p.onChanged()}
                 onHandOff={p.onHandOff}
               />
-            }
+            )}
             busy={working}
             canStop={canStopChat}
             queueMode={queueMode && !pendingSwitch}
             stopping={stoppingNow}
-            disabled={phase === 'confirm' ? '先回答它的确认请求' : composerDisabled}
+            disabled={stoppingNow ? '正在停止当前轮…' : phase === 'confirm' ? '先回答它的确认请求' : composerDisabled}
             insert={composerInsert}
-            onSend={async (text, pictures) => {
+            onSend={async (text, pictures, queue) => {
               if (pendingSwitch) {
                 if (pictures.length > 0) throw new Error('换 AI 的第一条消息暂不支持附件，请先发送文字');
                 if (working || phase === 'confirm' || phase === 'starting') throw new Error('请等这一轮结束后再切换 AI');
@@ -963,8 +1055,8 @@ export function ThreadView(p: Props) {
                 return;
               }
               if (t.runtime === 'chat' && t.terminal) {
-                if ((working || phase === 'starting') && !stoppingNow) {
-                  chatOutbox.enqueue(t.terminal.id, text, pictures);
+                if (queue) {
+                  chatOutbox.enqueue(t, text, pictures);
                   return;
                 }
                 await chatOutbox.sendNow(t, text, pictures);
@@ -974,21 +1066,14 @@ export function ThreadView(p: Props) {
               p.onChanged();
             }}
             onStop={async () => {
-              setStoppingNow(true);
-              if (t.terminal) {
-                chatOutbox.pauseWaiting(t.terminal.id);
-                chatOutbox.markInFlightUnknown(t.terminal.id);
-              }
-              await act.stop(t);
+              if (t.runtime === 'chat' && t.terminal) await chatOutbox.interrupt(t);
+              else await act.stop(t);
               p.onChanged();
             }}
             onStopAndSend={
               t.runtime === 'chat' && canStopChat
                 ? async (text, pictures) => {
-                    setStoppingNow(true);
-                    if (t.terminal) chatOutbox.pauseWaiting(t.terminal.id);
-                    await stopIgnoringIdle();
-                    await chatOutbox.sendNow(t, text, pictures);
+                    await chatOutbox.interrupt(t, { text, pictures });
                     p.onChanged();
                   }
                 : undefined

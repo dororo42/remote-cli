@@ -122,8 +122,10 @@ main > .attach-tray { margin: 4px 12px 0; padding-left: 4px; }
 .task .line { color: var(--muted); font-size: .8rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task .state { flex: none; color: var(--muted); font-size: .76rem; }
 .task .chev { transform: none; }
+.task[aria-expanded="true"] .line { white-space: pre-wrap; overflow-wrap: anywhere; }
+.task[aria-expanded="true"] .chev { transform: rotate(90deg); }
 .steps > [hidden]:first-child + .task { border-top: 0; }
-.task[data-state="waiting"] .state { color: var(--busy-dot, var(--busy)); font-weight: 600; }
+.task[data-state="waiting"] .state { color: var(--busy-ink, var(--busy)); font-weight: 600; }
 .task[data-state="failed"] .state { color: var(--bad); }
 /* what Remote AI brought back from those tasks: folded, since it is not the user's words */
 .relayed { display: grid; gap: 4px; }
@@ -165,7 +167,9 @@ main > .attach-tray { margin: 4px 12px 0; padding-left: 4px; }
 #stands.confirm .dot { background: var(--bad); opacity: 1; box-shadow: 0 0 0 3px var(--bad-soft); }
 #stands.idle .dot { background: var(--good-dot, var(--good)); opacity: 1; box-shadow: 0 0 0 3px var(--good-soft); }
 @keyframes working { 50% { opacity: .35; } }
-#standing { font-weight: 600; color: var(--ink); flex: none; }
+#standing { font-weight: 600; color: var(--ink); min-width: 0; }
+#promote { flex: none; color: var(--accent-ink, var(--accent)); background: transparent; min-height: 38px; padding: 0 6px; margin-left: auto; font-weight: 600; }
+#promote:not([hidden]) ~ #go { margin-left: 0; }
 #clock { font-variant-numeric: tabular-nums; font-size: .84rem; font-weight: 600; flex: none; }
 #again { margin-left: auto; min-height: 36px; padding: 0 14px; border-radius: 999px; font-size: .84rem; font-weight: 600; transition: transform .1s, opacity .12s; }
 #switch-bar { display: flex; align-items: center; gap: 8px; margin: 2px 12px 0; padding: 7px 10px 7px 12px; border-radius: 14px; background: color-mix(in srgb, var(--tool-tint, var(--accent)) 11%, var(--panel)); border: 1px solid color-mix(in srgb, var(--tool-tint, var(--accent)) 28%, var(--line)); font-size: .82rem; color: var(--ink); }
@@ -174,8 +178,12 @@ main > .attach-tray { margin: 4px 12px 0; padding-left: 4px; }
 #switch-bar.tool-agy { --tool-tint: #6366f1; }
 #switch-bar-icon { flex: none; display: grid; place-items: center; color: var(--tool-tint, var(--accent)); }
 #switch-bar-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
-#switch-cancel { flex: none; padding: 3px 9px; border-radius: 999px; font-size: .78rem; font-weight: 600; color: var(--muted); background: color-mix(in srgb, var(--panel) 80%, transparent); }
+#switch-cancel { flex: none; min-height: 32px; padding: 4px 10px; border-radius: 999px; font-size: .78rem; font-weight: 600; color: var(--muted); background: color-mix(in srgb, var(--panel) 80%, transparent); }
 #switch-cancel:active { background: var(--raised); }
+html[data-skin="dawn"] .note.bad,
+html[data-skin="dawn"] .ask .answers .no,
+html[data-skin="dawn"] .step.fail .more,
+html[data-skin="dawn"] .task[data-state="failed"] .state { color: #9c3350; }
 /* Keep the full writing width even when attachments and model switching are available. */
 #write { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; margin: 4px 10px 10px; padding: 6px; border: 1px solid var(--chat-composer-border, var(--line)); border-radius: 18px; background: var(--chat-composer-bg, var(--bg)); }
 #write:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, var(--line)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent); }
@@ -219,3 +227,13 @@ main > .attach-tray { margin: 4px 12px 0; padding-left: 4px; }
 .ask-risk-note { margin: 4px 0 0; font-size: .82rem; color: var(--bad); }
 .ask-more { margin-top: 6px; padding: 2px 0; font-size: .8rem; font-weight: 600; color: var(--accent); background: transparent; border: 0; cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+#limit-bar:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 12px; background: var(--accent-soft); font-size: .86rem; }
+#limit-bar strong { margin-right: auto; font-weight: 600; }
+#limit-bar button { padding: 0 11px; min-height: 40px; border-radius: 12px; color: var(--accent-ink); background: var(--panel); font-weight: 600; }
+#limit-bar [data-choice="switch"] { color: var(--on-accent); background: var(--accent); }
+@media (max-width: 600px) { #limit-bar strong { width: 100%; } }
+
+.past-tasks > summary { cursor: pointer; padding: 12px 0; font-size: 14px; }
+.task-details { min-width: 0; padding: 6px 4px; overflow-wrap: anywhere; }
+.task-jump, .task-parent { padding: 10px 2px; color: var(--accent); text-align: left; overflow-wrap: anywhere; }

@@ -61,6 +61,9 @@ import ownership
 import peers as peers_mod
 import quotas as quotas_store
 import teams
+import tool_policy
+import limit_recovery as limits
+from task_links import TaskLinks, first_request, internal
 import worktrees
 
 VERSION = "0.8.0"
@@ -193,12 +196,9 @@ UPLOAD_ACTIONS = ("file_upload_start", "file_upload_chunk", "file_upload_finish"
 FILE_ACTIONS = ("file_list", "file_read", "file_find") + UPLOAD_ACTIONS
 FILE_PIECE = 737280     # bytes of a file in one answer, as the Windows agent cuts them
 FILE_ENTRIES = 3000     # entries of a folder in one answer
-TOOL_LABELS = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "qoder": "Qoder", "cline": "Cline", "pi": "Pi"}
+TOOL_LABELS = tool_policy.LABELS
 FEATURES = ["terminal-exit", "files", "file-upload", "file-find", "tasks", "attachments", "file-attachments", "peek", "marks", "delete", "end", "work", "chat", "osc-7501", "chains", "brief", "schedule-days", "handover", "reopen", "teams", "teams-v2", "teams-grouped",
-            "teams-roster"]
-# A roster picks which tools fill the roles here. Model and thinking-effort
-# choices are not wired into these tools' command lines, so those flags stay
-# unadvertised: the phone must not offer controls whose picks do nothing.
+            "teams-roster", "chat-empty"]
 CLAUDE_READ_ONLY_TOOLS = frozenset(("Read", "Glob", "Grep", "LS", "NotebookRead"))
 ATTACHMENT_LIMIT = 20 * 1024 * 1024
 ATTACHMENT_PATH = re.compile(r'^\.remote-ai/attachments/[0-9]{8}-[0-9]{6}-[0-9a-f]{6}(?:\.(?:png|jpg|jpeg|webp|gif)|-[^<>:"/\\|?*\x00-\x1f\x7f-\x9f\u2028\u2029]{1,60}(?<![. ]))$')
@@ -209,7 +209,7 @@ WORK_ACTIONS = ("work_stats", "work_schedules", "work_schedule_set", "work_sched
                 "work_chains", "work_chain_set", "work_chain_remove",
                 "work_teams", "work_team_start", "work_team_stop", "work_team_resume",
                 "work_team_remove", "work_team_say", "work_team_pick", "work_team_swap")
-CHAIN_TOOLS = ("claude", "codex", "opencode", "qoder", "cline", "pi")   # the conversations the phone can pass between
+CHAIN_TOOLS = tuple(TOOL_LABELS)   # the conversations the phone can pass between
 TEAM_FEATURES = tuple(tool + "-team" for tool in CHAIN_TOOLS)
 # A turn is over once the source's record has been quiet this long after growing. Measured
 # against 32 real opencode working turns (1121 in-turn record writes, 2026-11): 11% of the
@@ -1015,26 +1015,20 @@ def rows(text):
                 yield row
 
 
-def claude_title(path):
-    """The name Claude Code shows for a conversation; without one, what was asked last,
-    else what it began with."""
-    custom = named = last = ""
+def claude_name(path):
+    custom = named = ""
     for row in rows(read_part(path, True, 256 * 1024)):
         custom = row.get("customTitle") if isinstance(row.get("customTitle"), str) else custom
         named = row.get("aiTitle") if isinstance(row.get("aiTitle"), str) else named
-        last = row.get("lastPrompt") if isinstance(row.get("lastPrompt"), str) else last
-    if tidy(custom or named or last):
-        return tidy(custom or named or last)
-    for row in rows(read_part(path, False, 768 * 1024)):
-        message = row.get("message")
-        if row.get("type") != "user" or row.get("isSidechain") or row.get("isMeta") or not isinstance(message, dict):
-            continue
-        content = message.get("content")
-        if isinstance(content, list):
-            content = next((p.get("text") for p in content if isinstance(p, dict) and p.get("type") == "text"), "")
-        if isinstance(content, str) and tidy(content):
-            return tidy(content)
-    return ""
+    return tidy(custom or ("" if internal(named) else named)), bool(custom)
+
+
+def opening(path):
+    return first_request(rows(read_part(path, False, 256 * 1024)), strip_handover_ask)
+
+
+def claude_title(path):
+    return claude_name(path)[0] or tidy(opening(path))
 
 
 def said(path, tool):
@@ -1290,14 +1284,14 @@ class Marks:
 
     def __init__(self, data):
         self.file = os.path.join(data, "conversation-marks.json")
-        self.kept = {kind: [] for kind in MARKS}
+        self.kept = {kind: [] for kind in (*MARKS, "replaced")}
         try:
             with open(self.file, encoding="utf-8") as stream:
                 read = json.load(stream)
-            for kind in MARKS:
+            for kind in self.kept:
                 items = read.get(kind) if isinstance(read, dict) else None
                 for key in items if isinstance(items, list) else []:
-                    if isinstance(key, str) and 0 < len(key) <= 80 and key not in self.kept[kind]:
+                    if isinstance(key, str) and 0 < len(key) <= 149 and key not in self.kept[kind]:
                         self.kept[kind].append(key)
                 del self.kept[kind][MAX_MARKS:]
         except (OSError, ValueError):
@@ -1308,7 +1302,7 @@ class Marks:
 
     def set(self, kind, tool, session, on):
         """Says that a conversation is of a kind, or no longer is; whether that changed anything."""
-        if kind not in MARKS:
+        if kind not in self.kept:
             raise OpError("没有这种标记")
         keys, key = self.kept[kind], "%s:%s" % (tool, session)
         if (key in keys) == on:
@@ -1512,7 +1506,8 @@ class Handovers:
         tool, session = str(tool or ""), str(session or "")
         with self.lock:
             idx = self._find_thread_idx(tool, session)
-            return self.threads[idx]["title"] if idx >= 0 else ""
+            title = self.threads[idx]["title"] if idx >= 0 else ""
+            return "" if internal(title) else title
 
 
 def trash(path):
@@ -1546,11 +1541,13 @@ class Sessions:
     program has open in a folder that is no project is listed too, without a project
     (dir "") and with its folder: the phone can look at it, and make the folder a project."""
 
-    def __init__(self, marks=None, handovers=None):
+    def __init__(self, marks=None, handovers=None, links=None):
+        self.links = links or TaskLinks(chains=handovers)
+        self.named = set()
         self.marks = marks
         self.handovers = handovers
         self.home = os.path.expanduser("~")
-        self.titles = {}                # path -> (mtime, size, title)
+        self.titles = {}                # path -> (mtime_ns, size, title, names_stamp)
         self.folders = {}               # codex rollout path -> the folder it worked in
         self.used = {}                  # the same path, or a folder of Claude Code's -> by what it is used
         self.spoken = {}                # a folder of Claude Code's conversations -> the folder they were held in
@@ -1902,14 +1899,17 @@ class Sessions:
         if self.handovers:
             for entry in found:
                 first_title = self.handovers.title(entry["tool"], entry["id"])
-                if first_title:
+                if first_title and (entry["tool"], entry["id"]) not in self.named:
                     entry["title"] = first_title
             found = [entry for entry in found if not self.handovers.gone_on(entry["tool"], entry["id"])]
+        if self.marks:
+            found = [s for s in found if not self.marks.has("replaced", s["tool"], s["id"])]
         for entry in found:
             for kind in MARKS:
                 entry[kind] = bool(self.marks and self.marks.has(kind, entry["tool"], entry["id"]))
         # the ones a program has open and the ones their owner pinned are listed whatever their age
         found.sort(key=lambda entry: (not (entry["live"] or entry["pinned"]), -entry["updated"]))
+        found = ([s for s in found if 'child' not in s][:200] + [s for s in found if 'child' in s][:200])
         if found != self.found:
             self.found = found
             self.version += 1
@@ -1933,17 +1933,36 @@ class Sessions:
             self.used[path] = self.used_by(found.group(1) if found else "")
         return self.used[path]
 
-    def _title(self, path, info):
+    def _title(self, path, info, session, tool="claude"):
         cached = self.titles.get(path)
-        if cached and cached[:2] == (info.st_mtime, info.st_size):
+        names_stamp = self.names[0] if tool == 'codex' else None
+        if cached and cached[:2] == (info.st_mtime_ns, info.st_size) and cached[3] == names_stamp:
+            self.links.inspect(tool, session, None, path, info)
             return cached[2]
         try:
-            title = claude_title(path)
+            first = opening(path)
+            if first.startswith("【只读请教】"):
+                return ""
+            child = self.links.inspect(tool, session, first, path, info)
+            if tool == 'claude':
+                title, named = claude_name(path)
+            else:
+                title = tidy(str(self.names[1].get(session) or ""))
+                if internal(title) or title.startswith(('【子任务】', '【对话交接】')):
+                    title = ''
+                named = bool(title)
+            if named:
+                self.named.add((tool, session))
+            else:
+                self.named.discard((tool, session))
+                if child:
+                    title = child['title']
+            title = title or tidy(first) or ("Codex 对话 " + time.strftime("%m-%d %H:%M", time.localtime(info.st_mtime)) if tool == 'codex' else '')
         except OSError:
             return cached[2] if cached else ""
         if len(self.titles) > 2000:
             self.titles.clear()
-        self.titles[path] = (info.st_mtime, info.st_size, title)
+        self.titles[path] = (info.st_mtime_ns, info.st_size, title, names_stamp)
         return title
 
     def _claude_open(self, terminals):
@@ -1989,12 +2008,17 @@ class Sessions:
                 except OSError:
                     pass
             recent.sort(key=lambda item: item[0].st_mtime, reverse=True)
+            listed = 0
             for at, (info, path) in enumerate(recent):
                 session = os.path.basename(path)[:-6]
-                if not UUID_RE.match(session) or (at >= 15 and session not in taken):
+                if not UUID_RE.match(session) or (at >= 215 and listed >= 15 and session not in taken):
                     continue
-                title = self._title(path, info)
+                title = self._title(path, info, session)
                 held = taken.get(session)
+                if title and held is None and not self.links.of('claude', session):
+                    listed += 1
+                    if listed > 15:
+                        continue
                 if title:
                     found.append(self._entry(session, "claude", name, title, info, held is not None,
                                              kind=self._claude_kind(path), owner=self._owner(held, "record")))
@@ -2010,7 +2034,7 @@ class Sessions:
                 info = os.stat(path)
             except OSError:
                 continue                # nothing has been said in it yet
-            title = self._title(path, info)
+            title = self._title(path, info, session)
             if title:
                 found.append(self._entry(session, "claude", "", title, info, True, folder,
                                          kind=self._claude_kind(path), owner=self._owner(held, "record")))
@@ -2036,7 +2060,7 @@ class Sessions:
                 pass
         recent.sort(key=lambda item: item[0].st_mtime, reverse=True)
         found, counts = [], {}
-        for info, path in recent[:150]:
+        for info, path in recent[:350]:
             session = os.path.basename(path)[:-6][-36:]
             if not UUID_RE.match(session):
                 continue
@@ -2056,7 +2080,7 @@ class Sessions:
                 self.folders[path] = "" if '"parent_thread_id"' in head else str(told["cwd"] or "")
                 self.used[path] = self.used_by(told["source"], told["originator"])
             folder = self.folders[path]
-            name = next((n for n, p in dirs.items() if folder and os.path.normpath(folder) == p), None)
+            name = next((n for n, p in dirs.items() if folder and os.path.normpath(folder) == os.path.normpath(p)), None)
             pids = open_now.get(path) or []
             outside = [p for p in pids if owner_of(p, terminals) is None]
             live = bool(outside)
@@ -2064,22 +2088,22 @@ class Sessions:
             held = self._owner({"pid": outside[0], "holders": pids, "path": path} if live else None, "fd", folder)
             if folder:
                 self._offer(offers, dirs, folder, "codex", info.st_mtime, live, self.used.get(path, "终端"))
+            if name is not None or live:
+                title = self._title(path, info, session, 'codex')
+                if not title:
+                    continue
             if name is None:
                 # one that a program has open in a folder that is no project is listed with its folder
                 if live and elsewhere(os.path.normpath(folder) if folder else ""):
-                    title = tidy(str(self.names[1].get(session) or "")) \
-                        or "Codex 对话 " + time.strftime("%m-%d %H:%M", time.localtime(info.st_mtime))
                     found.append(self._entry(session, "codex", "", title, info, True, os.path.normpath(folder),
                                              kind=self.used.get(path, "终端"), owner=held))
                 continue
             if owner is not None and owner.tool == "codex" and not owner.session:
                 owner.session = session
-            if not live and counts.get(name, 0) >= 15:
-                continue
-            if not live:
+            if not live and not self.links.of('codex', session):
                 counts[name] = counts.get(name, 0) + 1
-            title = tidy(str(self.names[1].get(session) or "")) \
-                or "Codex 对话 " + time.strftime("%m-%d %H:%M", time.localtime(info.st_mtime))
+                if counts[name] > 15:
+                    continue
             found.append(self._entry(session, "codex", name, title, info, live,
                                      kind=self.used.get(path, "终端"), owner=held))
         return found
@@ -2145,7 +2169,7 @@ class Sessions:
             if not session_id_ok("opencode", session):
                 continue
             folder = directory or worktree or ""
-            name = next((n for n, p in dirs.items() if folder and os.path.normpath(folder) == p), None)
+            name = next((n for n, p in dirs.items() if folder and os.path.normpath(folder) == os.path.normpath(p)), None)
             if name is None:
                 continue
             pids = held.get(session) or []
@@ -2154,12 +2178,10 @@ class Sessions:
             if owner is not None and owner.tool == "opencode" and not owner.session:
                 owner.session = session
             live = bool(outside)
-            if not live and counts.get(name, 0) >= 15:
-                continue
-            if not live:
-                counts[name] = counts.get(name, 0) + 1
             title = tidy(str(title or "")) \
                 or "Opencode 对话 " + time.strftime("%m-%d %H:%M", time.localtime((updated or 0) / 1000))
+            if not self._list_external(counts, name, "opencode", session, title, live):
+                continue
             found.append(self._entry(session, "opencode", name, title,
                                      SimpleNamespace(st_mtime=(updated or 0) / 1000.0), live, folder,
                                      owner=self._owner({"pid": outside[0], "holders": pids} if live else None, "arg", folder)))
@@ -2209,7 +2231,7 @@ class Sessions:
                 except (OSError, ValueError):
                     continue
             recent.sort(key=lambda item: item[0].st_mtime, reverse=True)
-            for info, path, kind in recent[:60]:
+            for info, path, kind in recent[:215]:
                 if kind == "jsonl":
                     session = os.path.basename(path)[:-6]
                     title = self._qoder_title(path) \
@@ -2225,10 +2247,8 @@ class Sessions:
                 if owner is not None and owner.tool == "qoder" and not owner.session:
                     owner.session = session
                 live = bool(outside)
-                if not live and counts.get(name, 0) >= 15:
+                if not self._list_external(counts, name, "qoder", session, title, live):
                     continue
-                if not live:
-                    counts[name] = counts.get(name, 0) + 1
                 found.append(self._entry(session, "qoder", name, title, info, live, folder,
                                          owner=self._owner({"pid": outside[0], "holders": pids} if live else None, "arg", folder)))
         return found
@@ -2316,12 +2336,10 @@ class Sessions:
                 if owner is not None and owner.tool == "pi" and not owner.session:
                     owner.session = session
                 live = bool(outside)
-                if not live and counts.get(name, 0) >= 15:
-                    continue
-                if not live:
-                    counts[name] = counts.get(name, 0) + 1
                 title = self._pi_title(path) \
                     or "Pi 对话 " + time.strftime("%m-%d %H:%M", time.localtime(info.st_mtime))
+                if not self._list_external(counts, name, "pi", session, title, live):
+                    continue
                 found.append(self._entry(session, "pi", name, title, info, live, folder,
                                          owner=self._owner({"pid": outside[0], "holders": pids} if live else None,
                                                            evidence, folder)))
@@ -2406,16 +2424,14 @@ class Sessions:
             owner = owner_of(holders[0], terminals) if holders else None
             if owner is not None and owner.tool == "cline" and not owner.session:
                 owner.session = session
-            name = next((n for n, p in dirs.items() if folder and os.path.normpath(folder) == p), None)
+            name = next((n for n, p in dirs.items() if folder and os.path.normpath(folder) == os.path.normpath(p)), None)
             if name is None:
                 continue
             live = bool(outside)
-            if not live and counts.get(name, 0) >= 15:
-                continue
-            if not live:
-                counts[name] = counts.get(name, 0) + 1
             title = tidy(str(title or "")) \
                 or "Cline 对话 " + time.strftime("%m-%d %H:%M", time.localtime(iso_ms(started) / 1000))
+            if not self._list_external(counts, name, "cline", session, title, live):
+                continue
             found.append(self._entry(session, "cline", name, title,
                                      SimpleNamespace(st_mtime=iso_ms(started) / 1000.0), live, folder,
                                      owner=self._owner({"pid": outside[0], "holders": holders} if live else None,
@@ -2437,13 +2453,28 @@ class Sessions:
                 "path": str(held.get("path") or ""),
                 "holders": [one for one in (held.get("holders") or [pid]) if isinstance(one, int)] or [pid]}
 
+    def _list_external(self, counts, name, tool, session, title, live):
+        if title.startswith('【只读请教】'):
+            return False
+        if title.startswith('【子任务】'):
+            self.links.inspect(tool, session, title)
+        if live or self.links.of(tool, session):
+            return True
+        counts[name] = counts.get(name, 0) + 1
+        return counts[name] <= 15
+
     def _entry(self, session, tool, name, title, info, live, folder="", kind="", owner=None):
+        if internal(title):
+            title = tool + ' 对话'
         entry = {"id": session, "tool": tool, "dir": name, "folder": folder, "kind": kind, "title": title,
                  "updated": int(info.st_mtime * 1000),
                  "live": live, "now": live,      # what a program has open here is a command line: open is in use
                  "host": "cli" if live else "", "status": "",
                  "can_takeover": False, "ownership_known": True, "takeover_reason": "",
                  "ways": None, "why": None}
+        child = self.links.of(tool, session)
+        if child:
+            entry.update(child=child, kind='子任务')
         if not live:
             return entry
         seen = ownership.verdict(self.procs, tool, session, owner["folder"] if owner else folder,
@@ -3269,6 +3300,21 @@ def output_batch(lives):
 CHAT_TOOLS = ("claude", "codex")
 CHAT_DECISIONS = ("allow", "always", "deny")
 CHAT_OUTPUT_MOST = 60000        # of one step's output, what is passed on
+EMPTY_OPTIONS = {"id", "terminal", "at", "action", "tool", "dir", "form", "reopen", "replace_empty", "model", "effort", "mode"}
+
+
+def chat_options(op, source, maximum):
+    model, effort = op.get("model", ""), op.get("effort", "")
+    if not isinstance(model, str) or (model.strip() and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/\[\]-]{0,79}", model.strip())):
+        raise OpError("模型名称无效")
+    if not isinstance(effort, str) or (effort.strip() and not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", effort.strip().lower())):
+        raise OpError("思考深度无效")
+    modes = ("full", "edit", "read")
+    if op.get("mode", "") not in ("", *modes):
+        raise OpError("权限模式无效")
+    limit = maximum if maximum in modes else "full"
+    mode = op.get("mode") or getattr(source, "mode", "") or limit
+    return model.strip(), effort.strip().lower(), max(mode, limit, key=modes.index)
 
 
 def chat_brief(name, given):
@@ -3301,7 +3347,7 @@ class Chat(Live):
     mcp = None
     auto_ask = False
 
-    def __init__(self, terminal_id, project, cwd, tool, launcher, wake, session, resume, mode, mcp=None):
+    def __init__(self, terminal_id, project, cwd, tool, launcher, wake, session, resume, mode, policy, mcp=None, model="", effort=""):
         # (a terminal's fields, without a screen: Live.__init__ is not run, it would start a pty)
         self.id, self.project, self.dir, self.tool, self.session, self.status = terminal_id, project, cwd, tool, session, "starting"
         self.created = int(time.time() * 1000)
@@ -3322,8 +3368,36 @@ class Chat(Live):
         self.on_session = None
         self.on_close = None
         self.on_ask = None          # who hears what it asks: (ask, kind, title, text, choices)
+        self.policy = policy
         self.mcp, self.auto_ask = mcp, False
+        self.model, self.effort, self.mode = model, effort, mode
+        self.empty, self.recent, self.opened = not resume, [], threading.Event()
+        self.replaces = self.replacement_op = ""
+        self.first_request = self.limit_from = self.last_output = ""
+        self.auto_hop = self.progress = self.limit_failure = False
+        self.handover_ready = threading.Event()
+        self.last_event = time.monotonic()
+        self.thought_id, self.thought_prefix = None, ""
+        self.transfer = None
+        self.request_number = self.ended_number = 0
+        self.saving_limit = None
+        self.limit_session = session if resume else ""
         self.start(launcher, session, resume, mode)
+
+    def say(self, text, op_id="", attachments=None):
+        with self.gate:
+            self.send_turn(text, op_id, attachments)
+            self.empty = False
+            self.request_number += 1
+            self.limit_failure = False
+            request = strip_handover_ask(attachment_text(text, attachments or []))
+            self.first_request = self.first_request or request
+            self.remember("user", request)
+
+    def remember(self, role, text):
+        if text:
+            self.recent.append({"role": role, "text": text[:8000]})
+            del self.recent[:-32]
 
     def run(self, argv):
         env = dict(os.environ)
@@ -3350,6 +3424,31 @@ class Chat(Live):
     # ---- the tool's program
     def _read(self):
         try:
+            self._read_messages()
+        except BaseException:
+            # A failed reader cannot drain the pipes of a child still waiting for input.
+            if self.proc.poll() is None:
+                self.kill_leftovers()
+            raise
+        finally:
+            code = self.proc.wait()
+            try:
+                self._exit_events(code)
+            finally:
+                with self.lock:
+                    self.exit_code = code
+                    self.closed = self.drained = True
+                    self.closed_at = time.time()
+                self.opened.set()
+                self.handover_ready.set()
+                drop_tool_tmpdir(self.tool_tmp, self.tool_tmp_ours)
+                on_close = self.on_close
+                if on_close:
+                    threading.Thread(target=on_close, daemon=True).start()
+                self.wake()
+
+    def _read_messages(self):
+        try:
             for raw in self.proc.stdout:
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("{"):
@@ -3361,12 +3460,14 @@ class Chat(Live):
                 if isinstance(message, dict):
                     with self.gate:
                         try:
+                            self.last_event = time.monotonic()
                             self.received(message)
                         except (KeyError, TypeError, ValueError, AttributeError, IndexError):
                             pass            # a message of a shape not known here is passed over
         except (OSError, ValueError):
             pass
-        code = self.proc.wait()
+
+    def _exit_events(self, code):
         with self.gate:
             was_working = self.status in ("busy", "confirm")
             for ask in list(self.asks):
@@ -3380,15 +3481,6 @@ class Chat(Live):
                 self.turn_ended(how, "" if how == "stopped" else (tail or "对话已意外退出"), code)
             self.state("ended")
             self.flush()
-        with self.lock:
-            self.exit_code = code
-            self.closed = self.drained = True
-            self.closed_at = time.time()
-        on_close = self.on_close
-        if on_close:
-            threading.Thread(target=on_close, daemon=True).start()
-        self.wake()
-        drop_tool_tmpdir(self.tool_tmp, self.tool_tmp_ours)
 
     def _errors(self):
         try:
@@ -3430,6 +3522,7 @@ class Chat(Live):
         if not text:
             return
         if kind == "out":
+            self.last_output = text[-800:]
             had = self.printed.get(item, 0)
             if had >= CHAT_OUTPUT_MOST:
                 return
@@ -3438,6 +3531,10 @@ class Chat(Live):
             self.printed[item] = had + len(text)
         if kind == "more" and item == self.turn_words_id:
             self.turn_words = (self.turn_words + text)[-120000:]
+            self.record_progress(self.turn_words)
+        elif kind == "more" and item == self.thought_id and not self.progress:
+            self.thought_prefix += text
+            self.record_progress(self.thought_prefix)
         if self.gather[2] and (self.gather[0], self.gather[1]) != (kind, item):
             self.flush()
         self.gather = [kind, item, self.gather[2] + text]
@@ -3457,7 +3554,15 @@ class Chat(Live):
             return
         self.status, self.working_mode = now, working
         more = {"working_mode": working} if working else {}
-        self.event(t="state", state=now, at=int(time.time() * 1000), **more)
+        self.event(t="state", state=now, empty=self.empty and now == "idle", at=int(time.time() * 1000), **more)
+        if now == "ended":
+            self.opened.set()
+            self.handover_ready.set()
+
+    def ready(self):
+        if self.empty:
+            self.event(t="ready")
+        self.opened.set()
 
     def known(self, session):
         if session and session != self.session:
@@ -3469,7 +3574,33 @@ class Chat(Live):
                 except Exception:
                     pass
 
+    def connected(self):
+        self.progress = True
+        self.handover_ready.set()
+
+    def record_progress(self, text, complete=False):
+        if self.progress or not text or not text.strip():
+            return
+        if limits.body_started(text) or complete and not limits.exhausted("done", text):
+            self.connected()
+
+    def await_handover(self, silence, cancel):
+        self.last_event = time.monotonic()
+        while not self.handover_ready.is_set() and not cancel.is_set():
+            remaining = self.last_event + silence - time.monotonic()
+            if remaining <= 0:
+                raise OpError("长时间没有输出，请重试")
+            self.handover_ready.wait(min(.1, remaining))
+        if not self.progress:
+            raise OpError("接手的 AI 额度也已用完" if self.limit_failure else "接手前对话已停止")
+
     def item(self, item, kind, text, **more):
+        if kind == "thought" and not self.progress:
+            self.thought_id, self.thought_prefix = item, text or ""
+        if kind in ("text", "thought"):
+            self.record_progress(text)
+        if kind == "step":
+            self.connected()
         if kind == "text":
             self.turn_words_id = item
             self.turn_words = (text or "")[-120000:]
@@ -3481,6 +3612,8 @@ class Chat(Live):
             self.spoken(text)
 
     def done(self, item, ok, result):
+        if result:
+            self.last_output = str(result)[-800:]
         more = {"result": chat_shown(result)} if result and item not in self.printed else {}
         self.event(t="done", id=item, ok=ok, **more)
 
@@ -3494,7 +3627,15 @@ class Chat(Live):
     def turn_ended(self, how, error="", exit_code=None):
         """The turn is over, as `how`: what the phone keeps as its outcome, an error stripped of
         escapes and credentials, and of a failed turn why it failed (failure_kind, when known)."""
+        if how == "done":
+            self.record_progress(self.turn_words, complete=True)
+        self.ended_number = self.request_number
+        self.limit_failure = limits.exhausted(how, error or self.turn_words)
+        if self.limit_failure and how == 'done':
+            how, error = 'failed', '额度已用完'
+        self.handover_ready.set()
         self.outcome = how
+        self.policy.observe(self.tool, how, error)
         kind, shown = "", error
         crashed = isinstance(exit_code, int) and not isinstance(exit_code, bool) and exit_code != 0
         if how == "failed" and (error or crashed):
@@ -3505,7 +3646,10 @@ class Chat(Live):
             more["failure_kind"] = kind
         self.event(t="turn", end=how, at=int(time.time() * 1000), **more)
         self.halting = False
+        if how == "stopped" and self.mcp:
+            self.mcp.stopped()
         said = self.turn_words
+        self.remember("assistant", said)
         self.turn_words, self.turn_words_id = "", ""
         if how == "failed" and shown:
             if not said.strip():
@@ -3542,6 +3686,7 @@ class Chat(Live):
             more["preview"] = detail["preview"]
         self.event(t="ask", id=ask, kind=kind, title=title, text=detail["full"][:4000], options=options, **more)
         self.state("confirm")
+        self.connected()
         heard = self.on_ask
         if heard:
             threading.Thread(target=heard, args=(ask, kind, title, detail["full"], list(choices or [])), daemon=True).start()
@@ -3626,6 +3771,10 @@ class ClaudeChat(Chat):
         argv = [launcher, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                 "--replay-user-messages", "--permission-prompt-tool", "stdio", "--resume" if resume else "--session-id", session]
         argv += ["--permission-mode", "plan"] if mode == "read" else ["--permission-mode", "acceptEdits"] if mode == "edit" else []
+        if self.model:
+            argv += ["--model", self.model]
+        if self.effort:
+            argv += ["--effort", self.effort]
         if self.mcp and self.mcp.config_file:
             argv += ["--mcp-config", self.mcp.config_file, "--strict-mcp-config"]
         self.run(argv)
@@ -3634,7 +3783,7 @@ class ClaudeChat(Chat):
         with self.gate:
             self.state("idle")
 
-    def say(self, text, op_id="", attachments=None):
+    def send_turn(self, text, op_id, attachments):
         attachments = attachments or []
         shown = attachment_text(text, attachments)
         with self.gate:
@@ -3655,7 +3804,12 @@ class ClaudeChat(Chat):
 
     def received(self, m):
         kind = m.get("type")
-        if kind == "system":
+        if kind == "control_response" and str((m.get("response") or {}).get("request_id", "")).startswith("init-"):
+            if m["response"].get("subtype") != "success":
+                self.state("ended")
+            else:
+                self.ready()
+        elif kind == "system":
             if m.get("subtype") == "init":
                 self.known(m.get("session_id") or "")
             elif m.get("subtype") == "status" and m.get("status") == "requesting" and self.status == "idle":
@@ -3734,6 +3888,8 @@ class ClaudeChat(Chat):
                     elif isinstance(given, dict) and name in ("Edit", "Write", "MultiEdit"):
                         more["detail"] = str(given.get("file_path") or "")
                 self.item(item, "step", title, **more)
+            elif part.get("type") == "thinking":
+                self.record_progress(part.get("thinking"), complete=True)
             elif part.get("type") == "text" and message.get("id") not in self.streamed and (part.get("text") or "").strip():
                 self.item("%s:t%s" % (message.get("id"), secrets.token_hex(3)), "text", part["text"])
 
@@ -3814,6 +3970,7 @@ class CodexChat(Chat):
     def start(self, launcher, session, resume, mode):
         if resume and not session_id_ok("codex", session):
             raise OpError("对话编号无效")
+        self.quota_request = None
         self.next, self.waiting, self.turn, self.early, self.thoughts = 0, {}, "", [], set()
         argv = [launcher, "app-server"]
         if self.mcp and self.mcp.command:
@@ -3825,6 +3982,10 @@ class CodexChat(Chat):
         self.call("initialize", {"clientInfo": {"name": "remote-ai", "title": "Remote AI", "version": "1"}}, lambda _: None)
         self.send({"method": "initialized", "params": {}})
         given = {"cwd": self.dir}
+        if self.model:
+            given["model"] = self.model
+        if self.effort:
+            given["config"] = {"model_reasoning_effort": self.effort}
         if mode in ("read", "edit"):
             given["sandbox"] = "read-only" if mode == "read" else "workspace-write"
         if resume:
@@ -3837,6 +3998,7 @@ class CodexChat(Chat):
                 return self.state("ended")
             self.known(thread)
             self.state("busy" if self.status == "busy" else "idle")
+            self.ready()
             for text, op_id, attachments in self.early:
                 self.begin_turn(text, op_id, attachments)
             self.early = []
@@ -3853,7 +4015,7 @@ class CodexChat(Chat):
     def words(text, attachments=None):
         return [{"type": "text", "text": text, "text_elements": []}]
 
-    def say(self, text, op_id="", attachments=None):
+    def send_turn(self, text, op_id, attachments):
         attachments = attachments or []
         shown = attachment_text(text, attachments)
         with self.gate:
@@ -3869,9 +4031,17 @@ class CodexChat(Chat):
             self.begin_turn(text, op_id, attachments)
 
     def ask_rate_limits(self):
-        self.call("account/rateLimits/read", {}, lambda answer: self.note_quota(
-            "codex", quotas_store.from_codex((answer.get("result") or {}).get("rateLimits") or
-                                             (answer.get("result") or {}))))
+        def received(answer):
+            self.quota_request = None
+            result = answer.get("result") or {}
+            self.note_quota("codex", quotas_store.from_codex(result.get("rateLimits") or result))
+            self.wake()
+
+        with self.gate:
+            if self.quota_request is not None and time.monotonic() - self.quota_request < 20:
+                return
+            self.quota_request = time.monotonic()
+            self.call("account/rateLimits/read", {}, received)
 
     def begin_turn(self, text, op_id, attachments=None):
         with self.gate:
@@ -3889,7 +4059,12 @@ class CodexChat(Chat):
             begun = ((answer.get("result") or {}).get("turn") or {}).get("id") or ""
             if begun and not self.turn:
                 self.turn = begun
-        self.call("turn/start", {"threadId": self.session, "input": self.words(shown), "clientUserMessageId": op_id or secrets.token_hex(16)}, started)
+        params = {"threadId": self.session, "input": self.words(shown), "clientUserMessageId": op_id or secrets.token_hex(16)}
+        if self.model:
+            params["model"] = self.model
+        if self.effort:
+            params["effort"] = self.effort
+        self.call("turn/start", params, started)
 
     def stop_turn(self):
         with self.gate:
@@ -4011,6 +4186,7 @@ class CodexChat(Chat):
             if key == self.turn_words_id or text:
                 self.turn_words_id = key
                 self.turn_words = text[-120000:]
+            self.record_progress(text, complete=True)
             self.event(t="set", id=key, text=text)
             self.said_last = ""
             self.spoken(text)
@@ -4056,12 +4232,12 @@ class CodexChat(Chat):
         self.send({"id": request["id"], "result": result})
 
 
-def open_chat(terminal_id, project, cwd, tool, launcher, wake, session, resume, mode, mcp=None):
+def open_chat(terminal_id, project, cwd, tool, launcher, wake, session, resume, mode, policy, mcp=None, model="", effort=""):
     """A conversation of `tool`, new or (`resume`) the saved one `session` gone on with."""
     kind = ClaudeChat if tool == "claude" else CodexChat if tool == "codex" else None
     if kind is None:
         raise OpError("这个工具不支持对话")
-    return kind(terminal_id, project, cwd, tool, launcher, wake, session, resume, mode, mcp)
+    return kind(terminal_id, project, cwd, tool, launcher, wake, session, resume, mode, policy, mcp, model, effort)
 
 
 def chat_fields(live):
@@ -4072,6 +4248,8 @@ def chat_fields(live):
     if not isinstance(live, Chat):
         return {}
     return {"form": "chat", "said": live.said_last, "ask": live.asking,
+            "empty": live.empty, **({"replaces": live.replaces} if live.replaces else {}),
+            "model": live.model, "effort": live.effort, "mode": live.mode,
             "outcome": live.outcome, "working_mode": live.working_mode}
 
 
@@ -4743,20 +4921,22 @@ class Agent:
         self.projects = Projects(data)
         self.marks = Marks(data)
         self.handovers = Handovers(data)
-        self.sessions = Sessions(self.marks, self.handovers)
+        self.sessions = Sessions(self.marks, self.handovers, TaskLinks(data, self.handovers))
         self.uploads = Uploads()
         # the owner's work: in numbers, and the questions asked at a set time
         self.stats = Stats(self.sessions.claude_home, lambda: os.environ.get("CODEX_HOME") or os.path.join(self.sessions.home, ".codex"))
         self.schedules = Schedules(os.path.join(data, "schedules.json"))
         self.chains = Chains(os.path.join(data, "chains.json"))
+        self.limits = limits.Journal(data)
+        self.policy = tool_policy.Policy(data, find_tool)
         self.quotas = quotas_store.Quotas(data)
         self.next_codex_ask = self.next_agy_ask = 0.0
         # what a conversation the phone runs hands to another AI by itself (delegations.py)
         self.delegations = delegations_mod.Delegations(delegations_mod.Hands(
             begin=self.begin_task, state_of=self.state_of, say=self.say_to_giver, stop=self.stop_member, close=self.close_member,
             answer=self.answer_in, card=self.card_in, label=peers_mod.peers_label, session_of=self.session_of,
-            available=self.crew_of, limits=self.quotas.of), changed=lambda: self.wake())
-        self.peers = peers_mod.Peers(peers_mod.socket_path(data), find_tool, quota_of=self.quotas.of,
+            available=self.crew_of, limits=self.quotas.of, policy=self.policy), changed=lambda: self.wake())
+        self.peers = peers_mod.Peers(peers_mod.socket_path(data), self.policy, quota_of=self.quotas.of,
                                      config_dir=data, chat_tools=CHAT_TOOLS,
                                      open_read_only=self.open_peer_chat,
                                      bridge_script=os.path.abspath(__file__), delegations=self.delegations)
@@ -4765,7 +4945,7 @@ class Agent:
             begin_in=self.begin_member_in, say=self.say_to_member,
             say_with_attachments=self.say_to_member_with_attachments,
             stop=self.stop_member, close=self.close_member,
-            changes=self.changes_of, available=self.chat_tools_available, limits=self.quotas.of,
+            changes=self.changes_of, available=self.chat_tools_available, limits=self.quotas.of, policy=self.policy,
             make_worktree=self.make_team_worktree, worktree_diff=self.worktrees.diff,
             worktree_stat=self.worktrees.stat, apply_worktree=self.apply_team_worktree,
             clean_worktrees=self.clean_team_worktrees, tasks=self.delegations, leads=CHAT_TOOLS),
@@ -4777,9 +4957,12 @@ class Agent:
         self.team_seen_lock = threading.Lock()
         self.next_asking = 0.0
         self.sessions_sent = ((0, 0), 0.0)   # ((sessions.version, teams_version), when)
+        self.installed_tools = []
         self.tools = (["shell"], 0.0)
         self.terminals = {}
         self.completed = {}
+        self.replacing = {}
+        self.handover_silence = 90
         self.reported = set()
         self.work = threading.RLock()
         self.wakeup = threading.Event()
@@ -4898,7 +5081,8 @@ class Agent:
                     break
             now = time.time()
             if now - self.tools[1] > 30:
-                self.tools = ([t for t in ("claude", "codex", "opencode", "qoder", "cline", "pi") if find_tool(t)] + ["shell"], now)
+                self.installed_tools = self.policy.installed_tools()
+                self.tools = ([t for t in self.installed_tools if self.policy.mode(t) != "off"] + ["shell"], now)
             self.uploads.expire()               # uploads nothing has arrived for lose their temp files
             # what the conversation lookup works on: its own thread takes it from here
             self.scan_want = (dirs, list(self.terminals.values()))
@@ -4906,6 +5090,7 @@ class Agent:
                 self.next_asking = now + 15
                 self.ask(now)
             if enabled:
+                self.recover_limits(cfg, dirs, now)
                 for due, source in self.chains.step(self.sessions.found, now):
                     try:
                         read = self.sessions.read(source["id"], source["tool"], source["dir"], dirs)
@@ -4914,10 +5099,9 @@ class Agent:
                     except (OpError, OSError, ValueError) as failed:
                         self.chains.done(due["id"], False, str(failed), now)
                 codex_chats = [one for one in self.terminals.values() if isinstance(one, CodexChat) and not one.closed]
-                if codex_chats and now >= self.next_codex_ask:
+                if codex_chats and now >= self.next_codex_ask and self.policy.allows("codex", True):
                     self.next_codex_ask = now + 600
-                    for one in codex_chats:
-                        one.ask_rate_limits()
+                    codex_chats[0].ask_rate_limits()
                 if now >= self.next_agy_ask:
                     self.next_agy_ask = now + 600
                     agy = find_tool("agy")
@@ -4925,6 +5109,7 @@ class Agent:
                         threading.Thread(target=self.quotas.ask_agy, args=(agy,), daemon=True).start()
             for live in self.terminals.values():
                 if live.session:
+                    self.sessions.links.bind(live, self.terminals)
                     self.teams.learn(live.id, live.tool, live.session)
                     hf = getattr(live, "handed_from", None)
                     if hf is not None:
@@ -4935,7 +5120,10 @@ class Agent:
             team_features = [one for one in TEAM_FEATURES if one[:-5] in self.tools[0]]
             payload = {
                 "info": {"instance": self.instance, "enabled": enabled, "tools": self.tools[0],
-                         "features": FEATURES + team_features,
+                         "features": FEATURES + team_features + ["tool-policy", "limit-handover", "task-links"],
+                         "limit_auto": self.limits.automatic,
+                         "tool_policy": self.policy.report(self.installed_tools),
+                         "superseded": self.marks.kept["replaced"][-MAX_TERMINALS:],
                          "quotas": self.quotas.report() if enabled else [],
                          "team_cards": self.teams.cards(self.terminal_is_asking) if enabled else [],
                          "version": VERSION, "newer": "",
@@ -4947,6 +5135,9 @@ class Agent:
                                "state": "closed" if live.closed else "running",
                                "cols": live.cols, "rows": live.rows, "session": live.session,
                                "team": self.teams.team_of(live.id, live.tool, live.session),
+                               "limit": self.limits.view(live) if isinstance(live, Chat) else None,
+                               "limit_from": live.limit_from if isinstance(live, Chat) else "",
+                               "child": self.sessions.links.of(live.tool, live.session),
                                "parent": self.task_of(live.id, "parent"), "task": self.task_of(live.id, "id"),
                                "status": "" if live.closed or live.status == "ended" else live.status, "exit_code": live.exit_code,
                                "stale": (not isinstance(live, Chat)) and bool(getattr(live, "status_stale", False)),
@@ -4996,7 +5187,8 @@ class Agent:
                     self.terminals[key].told_closed = True
             for ack in acks:
                 self.reported.add(ack["id"])
-                ack.pop("result", None)         # handed over once: nothing of a file is kept
+                if not ack.get("result", {}).get("replaced_empty"):
+                    ack.pop("result", None)     # handed over once: nothing of a file is kept
             ops = result.get("operations")
             if isinstance(ops, list):
                 for op in ops:
@@ -5030,8 +5222,9 @@ class Agent:
         """Carries out one operation. Called with self.work held, from the report loop or
         the held pull; the same id is never carried out twice."""
         try:
-            op_id, terminal = check_op(op, need_terminal=op.get("action") not in
-                                       PROJECT_ACTIONS + FILE_ACTIONS + WORK_ACTIONS + ("session_read", "session_mark", "session_delete", "session_end"))
+            without_terminal = PROJECT_ACTIONS + FILE_ACTIONS + WORK_ACTIONS + (
+                "settings_read", "settings_change", "session_read", "session_mark", "session_delete", "session_end")
+            op_id, terminal = check_op(op, need_terminal=op.get("action") not in without_terminal)
         except OpError as error:
             say("拒绝操作：%s" % error)
             return
@@ -5043,7 +5236,22 @@ class Agent:
             if cfg.get("RemoteEnabled") is not True:
                 raise OpError("电脑远控已关闭")
             action = str(op.get("action") or "")
-            if action in PROJECT_ACTIONS:
+            if action == "settings_change" and op.get("name") == "limit_auto":
+                if type(op.get("value")) is not bool:
+                    raise OpError("请选择是否自动转交")
+                self.limits.automatic = op['value']
+                self.limits.save()
+                result = {"tool_policy": self.policy.report(), "limit_auto": self.limits.automatic}
+            elif action == "settings_change" and str(op.get("name") or "").startswith("tool_"):
+                try:
+                    self.policy.change(op["name"][5:], op.get("value"))
+                except OSError as exc:
+                    raise OpError("设置未保存，请检查电脑端的数据目录") from exc
+                self.tools = ([], 0.0)
+                result = {"tool_policy": self.policy.report(), "limit_auto": self.limits.automatic}
+            elif action == "settings_read":
+                result = {"tool_policy": self.policy.report(), "limit_auto": self.limits.automatic}
+            elif action in PROJECT_ACTIONS:
                 self.projects.change(op, action, cfg, self.terminals)
             elif action in FILE_ACTIONS:
                 root = dirs.get(str(op.get("dir") or ""))
@@ -5088,29 +5296,57 @@ class Agent:
             elif action in WORK_ACTIONS:
                 result = self.owner_work(action, op, dirs)
             elif action == "start":
-                self.start_terminal(op, dirs, terminal, op_id)
+                if op_id in self.replacing.values():
+                    return
+                result = self.start_terminal(op, dirs, terminal, op_id)
+                if op_id in self.replacing.values():
+                    return
             else:
                 live = self.terminals.get(terminal)
                 if live is None or live.closed:
                     raise OpError("终端已结束")
+                if "if_empty" in op and (action != "close" or not isinstance(live, Chat)):
+                    raise OpError("对话选项无效")
                 # a terminal can always be ended; typing into it needs its folder (or compare worktree) still allowed
-                if action != "close" and live.dir not in dirs.values() \
-                        and not (live.project in dirs and self.worktrees.contains(live.dir)):
+                if action != "close" and not self.allowed_folder(live, dirs):
                     raise OpError("目录不再获允许")
                 if isinstance(live, Chat):
                     # a conversation: told something, stopped, answered or ended; it has no screen to type into
                     self.last_input = time.time()
-                    if action == "say":
+                    if action == "stop" and "run" in op:
+                        switching = self.limits.get(live)
+                        if not live.transfer or not switching or op["run"] != switching["run"]:
+                            raise OpError("转交已结束，请刷新对话")
+                    if action == "limit":
+                        self.choose_limit(live, op, cfg, dirs)
+                    elif live.transfer and (action == "stop" or action == "close" and "if_empty" not in op):
+                        live.transfer.set()
+                        if action == "close":
+                            self.limits.clear(live)
+                            live.begin_close()
+                            self.teams.closed(live.id)
+                    elif live.dir in self.limits.folders:
+                        raise OpError('正在转交，请稍候')
+                    elif action == "say":
                         text = str(op.get("text") or "").strip()
                         attachments = read_attachments(live.dir, op.get("attachments"))
                         if (not text and not attachments) or len(text) > 8000:
                             raise OpError("请输入文字或添加图片，文字最多 8000 字")
                         live.say(text, op_id, attachments)
+                        live.auto_hop = False
+                        self.limits.clear(live)
                     elif action == "stop":
                         live.stop_turn()
                     elif action == "answer":
                         live.answer(str(op.get("ask") or ""), str(op.get("decision") or ""))
+                    elif action == "close" and "if_empty" in op:
+                        if (op["if_empty"] is not True or not live.empty or live.status != "idle"
+                                or self.teams.team_of(live.id, live.tool, live.session) or self.task_of(live.id, "id")):
+                            raise OpError("原对话已变更，请刷新后重试")
+                        self.retire_draft(live)
+                        threading.Thread(target=self.dispose_draft, args=(live,), daemon=True).start()
                     elif action == "close":
+                        self.limits.clear(live)
                         live.begin_close()
                         self.teams.closed(live.id)
                     else:
@@ -5132,7 +5368,7 @@ class Agent:
                     self.teams.closed(live.id)
                 else:
                     raise OpError("操作无效")
-        except (OpError, teams.OpError, worktrees.OpError) as exc:
+        except (OpError, teams.OpError, worktrees.OpError, tool_policy.Refused) as exc:
             error = str(exc)
         except Exception as exc:                # never leak a path or a stack to the phone
             error = "终端操作失败：" + type(exc).__name__
@@ -5173,8 +5409,11 @@ class Agent:
         live = next((one for one in self.terminals.values() if not one.closed and one.tool == tool and one.session.lower() == session.lower()), None)
         if live is None:
             raise OpError("这段对话没有在手机打开的终端里运行，这台电脑只能把消息发到那里")
+        self.require_free_folder(live.dir)
         if isinstance(live, Chat):
             live.say(text.strip())
+            self.limits.clear(live)
+            live.auto_hop = False
             self.last_input = time.time()
             return "已发到手机上的对话"
         live.write("\x1b[200~" + text.replace("\r\n", "\n").replace("\r", "\n").strip() + "\x1b[201~\r")
@@ -5282,16 +5521,245 @@ class Agent:
                         os.path.basename(folder.rstrip("/")))
         session = str(uuid.uuid4()) if peer_tool == "claude" else ""
         terminal = uuid.uuid4().hex
-        chat = open_chat(terminal, dir_name, folder, peer_tool, launcher, self.wake, session, False, "read")
+        chat = open_chat(terminal, dir_name, folder, peer_tool, launcher, self.wake, session, False, "read", self.policy)
         chat.auto_ask = True
         chat.quotas_note = self.quotas.note
         return chat
 
     # ---- the tasks a conversation gives out (delegations.py Hands): conversations the phone runs, begun here
+    def allowed_folder(self, live, dirs):
+        return live.dir in dirs.values() or live.project in dirs and self.worktrees.contains(live.dir)
+
+    def individual(self, chat):
+        return (isinstance(chat, Chat) and chat.project and chat.session and not chat.closed
+                and self.terminals.get(chat.id) is chat and not self.teams.team_of(chat.id, chat.tool, chat.session)
+                and not self.task_of(chat.id, "id") and not self.task_of(chat.id, "parent"))
+
+    def ended_chat(self, chat, how, said):
+        if not isinstance(chat, Chat) or not chat.limit_failure:
+            return self.heard(chat.id, how, said)
+        with self.work:
+            if not self.individual(chat):
+                return self.heard(chat.id, how, said)
+            number = chat.ended_number
+            if number != chat.request_number:
+                return
+            messages = [dict(m, text=limits.clean(m["text"])) for m in chat.recent]
+            if not messages:
+                return
+            if chat.first_request and messages[0]["text"] != limits.clean(chat.first_request):
+                messages.insert(0, dict(role="user", text=limits.clean(chat.first_request)))
+            chat.saving_limit = number
+        try:
+            self.save_limit(chat, number, messages, said)
+        finally:
+            with self.work:
+                if chat.saving_limit == number:
+                    chat.saving_limit = None
+
+    def save_limit(self, chat, number, messages, said):
+        now = time.time()
+        if self.policy.allows(chat.tool):
+            if isinstance(chat, CodexChat):
+                try:
+                    chat.ask_rate_limits()
+                    self.next_codex_ask = now + 600
+                except OpError:
+                    pass
+            elif isinstance(chat, ClaudeChat):
+                launcher = find_tool("claude")
+                if launcher:
+                    def refresh():
+                        self.quotas.ask_claude(launcher)
+                        self.wake()
+                    threading.Thread(target=refresh, daemon=True).start()
+        request = next((m["text"] for m in reversed(messages) if m["role"] == "user"), "")
+        source = dict(tool=chat.tool, id=chat.session, title="", dir=limits.clean(chat.project, 100))
+        summary = handover(source, messages, "").split("\n")
+        summary[2:2] = [limits.INSTRUCTION, limits.snapshot(chat.dir), "最近对话："] + [m["text"][:600] for m in messages[-6:]]
+        summary.extend(["最后的输出或错误：" + limits.clean(chat.last_output + " " + said, 800), "", HANDOVER_ASK, request])
+        reset = limits.reset_at(self.quotas, chat.tool, now)
+        suggested, remaining = limits.best(self.policy, self.quotas, CHAT_TOOLS, chat.tool)
+        with self.work:
+            if self.individual(chat) and number == chat.request_number:
+                self.limits.put(chat, dict(tool=chat.tool, at=now, run=uuid.uuid4().hex, state="paused", resets=reset,
+                                           error="", target="", tried=chat.auto_hop or not self.limits.automatic or bool(chat.asking),
+                                           suggest=suggested, remaining=remaining,
+                                           prompt="\n".join(summary)))
+                self.soon = True
+                self.wake()
+
+    def resume_limit(self, chat, row, dirs, now):
+        reason = ""
+        if chat.closed or chat.closing_at is not None:
+            reason = "原对话已关闭"
+        elif now - row["resets"] > limits.DAY:
+            reason = "已超过重置时间 24 小时"
+        elif chat.session and chat.limit_session != chat.session:
+            reason = "原会话已更换"
+        elif not self.policy.allows(chat.tool):
+            reason = "工具已停用或未安装"
+        elif not chat.session:
+            return
+        elif not self.individual(chat):
+            reason = "对话已加入协作"
+        if reason:
+            row.update(state="failed", resets=0, error=reason, target="", tried=True)
+            self.limits.save()
+            self.soon = True
+            return
+        if (now < row["resets"] or not chat.opened.is_set() or chat.status != "idle" or chat.asking or chat.id in self.replacing
+                or chat.dir in self.limits.folders or not self.allowed_folder(chat, dirs) or not os.path.isdir(chat.dir)):
+            return
+        # Record dispatch before sending. A restart cannot safely repeat an unacknowledged turn.
+        row.update(state="failed", resets=0, fired=True, tried=True, target="", error="续发结果未知，请检查对话")
+        self.limits.save()
+        self.soon = True
+        try:
+            chat.say("继续", row["run"])
+        except (OpError, OSError):
+            row["error"] = "没有发出，请手动继续"
+            self.limits.save()
+        else:
+            self.limits.clear(chat)
+
+    def recover_limits(self, cfg, dirs, now):
+        for chat in self.terminals.values():
+            if not isinstance(chat, Chat):
+                continue
+            waiting = self.limits.waiting(chat)
+            if waiting:
+                self.resume_limit(chat, waiting, dirs, now)
+                continue
+            row = self.limits.get(chat)
+            if not row or not self.individual(chat) or chat.status != "idle" or chat.asking:
+                continue
+            if row["state"] == "switching":
+                continue
+            suggested, remaining = limits.best(self.policy, self.quotas, CHAT_TOOLS, chat.tool)
+            reset = 0 if row.get("fired") else limits.reset_at(self.quotas, chat.tool, now) or row["resets"]
+            if (row.get("suggest"), row.get("remaining"), row["resets"]) != (suggested, remaining, reset):
+                row.update(suggest=suggested, remaining=remaining, resets=reset)
+                self.limits.save()
+                self.soon = True
+            if (self.limits.automatic and row["state"] == "paused" and not row["tried"]
+                    and 0 <= now - row["at"] <= limits.DAY):
+                row["tried"] = True
+                self.limits.save()
+                if suggested:
+                    try:
+                        self.choose_limit(chat, dict(choice="switch", tool=suggested, run=row["run"]), cfg, dirs, True)
+                    except (OpError, tool_policy.Refused):
+                        pass  # The original session is still available to its owner.
+
+    def choose_limit(self, source, op, cfg, dirs, automatic=False, legacy=None):
+        row = self.limits.get(source)
+        if (not row or row["run"] != op.get("run") or not self.individual(source) or source.status != "idle"
+                or source.asking or source.id in self.replacing or source.dir in self.limits.folders):
+            raise OpError("对话已变更，请刷新后重试")
+        choice = op.get("choice")
+        if choice == "wait" or choice == "cancel" and row["state"] == "waiting":
+            if choice == "wait" and (row["resets"] <= time.time() or row.get("fired")):
+                raise OpError("没有可用的重置时间，请手动继续")
+            row.update(state="waiting" if choice == "wait" else "paused", tried=True, target="", error="")
+            self.limits.save()
+            return
+        tool = op.get("tool")
+        if (choice != "switch" or tool not in CHAT_TOOLS or "mode" in op
+                or tool == source.tool and (automatic or not op.get("model") or op["model"] == source.model)):
+            raise OpError("请选择其他可用的 AI")
+        if (not self.allowed_folder(source, dirs) or any(t is not source and not t.closed and t.dir == source.dir
+                and (not isinstance(t, Chat) or t.status != "idle") for t in self.terminals.values())):
+            raise OpError("请等这个目录中的任务结束后再转交")
+        launcher = self.policy.require(tool, automatic)
+        model, effort, mode = chat_options(op, source, cfg.get("RemoteMaxMode"))
+        target_id = legacy["terminal"] if legacy else source.id
+        if legacy:
+            mode = chat_options(legacy, source, mode)[2]
+        row.update(state="switching", target=tool, error="", tried=True)
+        self.limits.save()
+        self.replacing[source.id] = legacy["id"] if legacy else row["run"]
+        self.limits.folders.add(source.dir)
+        cancel = source.transfer = threading.Event()
+        committed = False
+
+        def launch():
+            mcp = None if mode == "read" else self.peers.offer(tool, source.dir, target_id)
+            chat = open_chat(target_id, source.project, source.dir, tool, launcher, self.wake, "", False, mode,
+                             self.policy, mcp=mcp, model=model, effort=effort)
+            chat.quotas_note = self.quotas.note
+            chat.auto_hop = automatic
+            return chat
+
+        def accept(chat):
+            nonlocal committed
+            with self.work:
+                current = read_config(self.data)
+                if (cancel.is_set() or self.stop.is_set() or current.get("RemoteEnabled") is not True or not self.individual(source)
+                        or source.status != "idle" or source.asking or self.limits.get(source) is not row
+                        or not self.allowed_folder(source, self.projects.all(current)) or not self.policy.allows(tool, automatic)
+                        or chat_options({"mode": mode}, source, current.get("RemoteMaxMode"))[2] != mode
+                        or automatic and limits.best(self.policy, self.quotas, CHAT_TOOLS, source.tool)[0] != tool):
+                    raise OpError("对话已变更，请刷新后重试")
+            if legacy:
+                chat.before(source.recent, False)
+                chat.say(row["prompt"] + "\n" + limits.clean(legacy["text"]), legacy["id"])
+            else:
+                chat.say(row["prompt"], row["run"])
+            chat.await_handover(self.handover_silence, cancel)
+            with self.work, chat.gate:
+                if cancel.is_set() or self.stop.is_set() or not self.individual(source) or self.limits.get(source) is not row:
+                    raise OpError("原对话已变更")
+                if legacy:
+                    self.terminals.pop(source.id)
+                else:
+                    seal(source)
+                    chat.seq, chat.output, chat.out_bytes = source.seq, source.output, source.out_bytes
+                    chat.limit_from = source.tool
+                    with chat.lock:
+                        note = dict(t="note", text="已交给 " + TOOL_LABELS[tool], at=int(time.time() * 1000))
+                        chat.pending.insert(0, json.dumps(note, ensure_ascii=False) + "\n")
+                self.terminals[target_id] = chat
+                committed = True
+                self.limits.folders.discard(source.dir)
+                self.hear(chat)
+                self.limits.clear(source)
+                self.handovers.add(tool, chat.session, source.tool, source.session, "")
+                self.scan_wake.set()
+                if chat.limit_failure:
+                    threading.Thread(target=self.ended_chat, args=(chat, chat.outcome, chat.said_last), daemon=True).start()
+
+        def transfer():
+            try:
+                self.replace_driver(source, launch, accept, cancel)
+            except Exception as exc:
+                with self.work:
+                    if self.limits.get(source) is row:
+                        if cancel.is_set():
+                            row.update(state="paused", target="", error="")
+                        else:
+                            row.update(state="failed", error=str(exc) if isinstance(exc, OpError) else "启动失败，请检查工具后重试")
+                        self.limits.save()
+            finally:
+                with self.work:
+                    source.transfer = None
+                    self.replacing.pop(source.id, None)
+                    if not committed:
+                        self.limits.folders.discard(source.dir)
+                    if legacy:
+                        error = "已取消转交" if cancel.is_set() else row["error"]
+                        self.completed[legacy["id"]] = dict(id=legacy["id"], error=error)
+                        self.reported.discard(legacy["id"])
+                    self.soon = True
+                self.wake()
+
+        threading.Thread(target=transfer, daemon=False).start()
+
+
     def hear(self, chat):
         """A conversation the phone runs tells the teams and the tasks what its turns and questions are."""
         one = chat.id
-        chat.turned = lambda how, said: self.heard(one, how, said)
+        chat.turned = lambda how, said: self.ended_chat(chat, how, said)
         chat.on_ask = lambda ask, kind, title, text, choices: self.delegations.asked(one, ask, kind, title, text, choices)
 
     def heard(self, terminal, how, said):
@@ -5312,16 +5780,16 @@ class Agent:
     def crew_of(self, terminal):
         """The tools a conversation may give work to: its team's where it leads one, else those run as conversations."""
         crew = self.teams.crew_of(terminal)
-        return [one for one in CHAT_TOOLS if find_tool(one)] if crew is None else crew
+        if crew is None:
+            return [tool for tool in CHAT_TOOLS if self.policy.allows(tool, True)]
+        return [tool for tool in crew if self.policy.allows(tool)]
 
     def begin_task(self, one):
         """Begins a task's conversation beside the one that gives it out, or goes on with it: in the giver's folder,
         never working more widely than the computer allows, or in a worktree of the project where that is asked (a new
         one, or the one the task has already)."""
         tool = one["tool"]
-        launcher = find_tool(tool) if tool in CHAIN_TOOLS else None
-        if launcher is None:
-            raise delegations_mod.Refused("电脑上没有安装 " + peers_mod.peers_label(tool))
+        launcher = self.policy.require(tool)
         cfg = read_config(self.data)
         with self.work:
             parent = self.terminals.get(one["parent"])
@@ -5348,14 +5816,19 @@ class Agent:
         self.wake()
         return {"terminal": terminal, "worktree": worktree, "branch": branch}
 
+    def require_free_folder(self, folder):
+        if folder in self.limits.folders:
+            raise OpError('正在转交，请稍候')
+
     def open_member(self, terminal, project, cwd, tool, launcher, session, resume, mode, mcp, words):
         """Begins (or, `resume`, goes on with) a conversation of a team's or of a task, and says its words: run through
         its tool's structured mode where it has one, else in a terminal (called with self.work held)."""
+        self.require_free_folder(cwd)
         if not session and tool in ("claude", "opencode", "qoder", "pi"):
             # named by us, so the terminal knows its conversation at once (as start_terminal does)
             session = "ses_" + secrets.token_hex(13) if tool == "opencode" else str(uuid.uuid4())
         if tool in CHAT_TOOLS:
-            live = open_chat(terminal, project, cwd, tool, launcher, self.wake, session, resume, mode, mcp=mcp)
+            live = open_chat(terminal, project, cwd, tool, launcher, self.wake, session, resume, mode, self.policy, mcp=mcp)
             live.quotas_note = self.quotas.note
             live.on_session = lambda sid: self.teams.learn(terminal, tool, sid)
             self.hear(live)
@@ -5394,6 +5867,11 @@ class Agent:
 
     def card_in(self, terminal, card):
         with self.work:
+            self.sessions.links.card(terminal, card)
+            child = self.terminals.get(card.get('terminal'))
+            if child:
+                self.sessions.links.bind(child, self.terminals)
+                self.scan_wake.set()
             live = self.terminals.get(terminal)
         if isinstance(live, Chat) and not live.closed:
             with live.gate:
@@ -5456,9 +5934,7 @@ class Agent:
             raise OpError("目录未获允许")
         if tool not in CHAIN_TOOLS:
             raise OpError("电脑没有这个工具")
-        launcher = find_tool(tool)
-        if launcher is None:
-            raise OpError("电脑没有这个工具")
+        launcher = self.policy.require(tool)
         if folder_override:
             if not os.path.isdir(folder_override) or not self.worktrees.contains(folder_override):
                 raise OpError("独立工作区无效")
@@ -5486,9 +5962,11 @@ class Agent:
 
     def say_to_member_with_attachments(self, terminal, words, attachments=None):
         live = self.member(terminal)
+        self.require_free_folder(live.dir)
         attachments = list(attachments or [])
         if isinstance(live, Chat):
             live.say(words.strip(), attachments=attachments)
+            self.limits.clear(live)
             return
         baseline = self._pty_updated_now(live)
         with self.team_seen_lock:
@@ -5518,7 +5996,7 @@ class Agent:
         return worktrees.changes_in(folder) if folder else ""
 
     def chat_tools_available(self):
-        return [one for one in CHAIN_TOOLS if find_tool(one)]
+        return self.policy.chats()
 
     def make_team_worktree(self, dir_name, team_id, tool):
         cfg = read_config(self.data)
@@ -5614,12 +6092,17 @@ class Agent:
         if source is None or source.closed or source.closing_at is not None:
             raise OpError("原对话已结束，请刷新后重试")
         restart = op.get("restart") is True
-        if source.tool != tool or source.project != name:
+        replacing = "replace_empty" in op
+        if replacing and (op["replace_empty"] is not True or "model" not in op or set(op) - EMPTY_OPTIONS
+                          or not name or tool not in CHAT_TOOLS or op.get("form") != "chat" or not isinstance(source, Chat)
+                          or not source.empty or source.status not in ("idle", "starting") or self.task_of(source.id, "id")):
+            raise OpError("原对话已变更，请刷新后重试")
+        if (not replacing and source.tool != tool) or source.project != name:
             raise OpError("重启对话的选项无效" if restart else "切换视图的选项无效")
         if restart:
             if isinstance(source, Chat) != (op.get("form") == "chat"):
                 raise OpError("重启对话需保持原有显示方式")
-        else:
+        elif not replacing:
             if tool not in ("claude", "codex"):
                 raise OpError("切换视图的选项无效")
             if isinstance(source, Chat) == (op.get("form") == "chat"):
@@ -5639,23 +6122,106 @@ class Agent:
         if not str(op.get("text") or "").strip():
             raise OpError("请写下要交给它的话")
         from_tool, from_id = str(op.get("from_tool") or ""), str(op.get("from") or "")
+        if not session_id_ok(from_tool, from_id):
+            raise OpError("换 AI 的选项无效")
         saved = next((s for s in self.sessions.found
                       if s["tool"] == from_tool and s["id"].lower() == from_id.lower()), None)
+        running = next((t for t in self.terminals.values()
+                        if not t.closed and t.closing_at is None and t.tool == from_tool and t.project == name
+                        and from_id and (t.session or "").lower() == from_id.lower()), None)
+        if saved is None and isinstance(running, Chat) and not running.empty and running.recent:
+            saved = dict(id=from_id, tool=from_tool, dir=name, title=running.recent[0]["text"][:60])
         if saved is None:
             raise OpError("电脑上没有找到原来的对话，请刷新后重试")
         if saved["dir"] != name:
             raise OpError("只能在同一个项目里换 AI")
-        if self.teams.team_of_session(saved["tool"], saved["id"]):
+        if self.teams.team_of(running.id if running else "", saved["tool"], saved["id"]):
             raise OpError("协作任务中的对话请在协作里换 AI")
-        running = next((t for t in self.terminals.values()
-                        if not t.closed and t.closing_at is None and t.tool == saved["tool"]
-                        and (t.session or "").lower() == saved["id"].lower()), None)
         if running is not None and running.status in ("busy", "confirm"):
             raise OpError("对话正在执行或等待确认，请等这一轮结束或先停止")
         return saved, running
 
+    @staticmethod
+    def dispose_draft(source):
+        source.kill()
+        source.dispose()
+
+    def retire_draft(self, source):
+        self.terminals.pop(source.id)
+        self.hide_replaced(source)
+
+    def hide_replaced(self, source):
+        if source.session:
+            try:
+                self.marks.set("replaced", source.tool, source.session, True)
+            except OSError:
+                pass  # The in-memory exclusion still applies if the marks file is read-only.
+            self.sessions.found = [s for s in self.sessions.found if (s["tool"], s["id"]) != (source.tool, source.session)]
+            self.sessions.version += 1
+            self.scan_wake.set()
+
+    def replace_driver(self, source, launch, accept, cancel=None):
+        """Until accept commits, the original driver owns the chat and can be resumed."""
+        discard = None
+        try:
+            if cancel and cancel.is_set():
+                raise OpError("已取消转交")
+            chat = discard = launch()
+            deadline = time.monotonic() + 15
+            while not chat.opened.wait(.1):
+                if time.monotonic() >= deadline or cancel and cancel.is_set():
+                    raise OpError("新 AI 未就绪，请重试")
+            if chat.closed or chat.status != "idle":
+                raise OpError('新 AI 启动失败，原对话已保留，请重试')
+            accept(chat)
+            discard = source
+        finally:
+            if discard is not None:
+                with self.work:
+                    if self.terminals.get(chat.id) is chat:
+                        discard = source
+                self.dispose_draft(discard)
+                if cancel is not None and discard is chat:
+                    with self.work:
+                        self.hide_replaced(chat)
+
+    def replace_draft(self, op, source, root, launch):
+        receipt = {'id': op['id'], 'error': ''}
+
+        def accept(chat):
+            with self.work:
+                cfg = read_config(self.data)
+                if (self.stop.is_set() or cfg.get("RemoteEnabled") is not True
+                        or self.projects.all(cfg).get(chat.project) != root or not os.path.isdir(chat.dir)
+                        or chat_options(op, source, cfg.get("RemoteMaxMode"))[2] != chat.mode
+                        or not self.policy.allows(chat.tool) or chat.closed or chat.status != "idle" or chat.id in self.terminals
+                        or self.reopening(op, chat.tool, chat.project) is not source):
+                    raise OpError("原对话已变更，请刷新后重试")
+                chat.replaces, chat.replacement_op = source.id, op["id"]
+                self.retire_draft(source)
+                self.terminals[chat.id] = chat
+
+        try:
+            self.replace_driver(source, launch, accept)
+            receipt['result'] = {'replaced_empty': True}
+        except OpError as exc:
+            receipt['error'] = str(exc)
+        except Exception:
+            receipt['error'] = '新 AI 启动失败，请重试'
+        finally:
+            with self.work:
+                self.replacing.pop(source.id)
+                self.completed[op['id']] = receipt
+                self.reported.discard(op['id'])
+                self.last_activity, self.soon = time.time(), True
+            self.wake()
+
     def start_terminal(self, op, dirs, terminal, op_id=""):
         if terminal in self.terminals:
+            if "replace_empty" in op:
+                if op_id and getattr(self.terminals[terminal], "replacement_op", "") == op_id:
+                    return {"replaced_empty": True}
+                raise OpError("终端编号已被使用")
             return                              # already started; the operation is a repeat
         tool = str(op.get("tool") or "")
         if tool not in ("claude", "codex", "opencode", "qoder", "cline", "pi", "shell"):
@@ -5664,14 +6230,28 @@ class Agent:
         if name not in dirs:
             raise OpError("目录未获允许")
         cwd = dirs[name]
+        self.require_free_folder(cwd)
         if not os.path.isdir(cwd):
             raise OpError("电脑上没有这个文件夹")
         # the same conversation shown the other way: the terminal it leaves is ended below, once all else is certain
         source = self.reopening(op, tool, name) if "reopen" in op else None
+        if source and source.id in self.replacing:
+            raise OpError("正在切换，请稍后重试")
+        replacing = "replace_empty" in op
+        if replacing and source is None:
+            raise OpError("换 AI 的选项无效")
         handed, handed_runs = self.handed(op, tool, name) if ("from" in op or "from_tool" in op) else (None, None)
         if sum(1 for live in self.terminals.values() if not live.closed) - (1 if (source or handed_runs) else 0) >= MAX_TERMINALS:
             raise OpError("最多同时运行 %d 个终端，请先结束一个" % MAX_TERMINALS)
         cfg = read_config(self.data)
+        if self.individual(handed_runs):
+            row = self.limits.get(handed_runs)
+            if row:
+                choice = dict(choice='switch', run=row['run'], tool=tool, model=op.get('model', ''), effort=op.get('effort', ''))
+                self.choose_limit(handed_runs, choice, cfg, dirs, legacy=op)
+                return
+            if handed_runs.saving_limit == handed_runs.request_number:
+                raise OpError('正在保存检查点，请稍后重试')
         session = ""
         if tool == "shell":
             argv = [self.shell(cfg)]
@@ -5681,11 +6261,11 @@ class Agent:
             takeover = op.get("takeover") is True
             if op.get("fork") is True:
                 raise OpError("这台电脑不支持副本，请先在电脑上结束原来的程序")
-            launcher = find_tool(tool)
-            if launcher is None:
-                raise OpError("电脑没有这个工具")
+            launcher = self.policy.require(tool)
             session, history = (source.session, False) if source else (str(op.get("session") or ""), op.get("history") is True)
-            if source:
+            if replacing:
+                cwd, session = source.dir, ""
+            elif source:
                 cold_restart = op.get("restart") is True
                 has_saved = bool(session) and self.known_now(session, tool, name) is not None
                 if not has_saved:
@@ -5727,6 +6307,7 @@ class Agent:
                 # a conversation run through its tool's structured mode; the first thing to say is said at once
                 if tool not in CHAT_TOOLS or history:
                     raise OpError("对话选项无效")
+                model, effort, mode = chat_options(op, source or handed_runs, cfg.get("RemoteMaxMode"))
                 resume = not fresh and bool(session)     # (a new one of Claude Code's is named above, as for a terminal)
                 first_text = str(op.get("text") or "").strip()
                 handed_title, handed_msgs, handed_more = "", [], False
@@ -5734,17 +6315,33 @@ class Agent:
                     handed_title = self.handovers.title(handed["tool"], handed["id"]) or handed["title"]
                     handed_msgs, handed_more = self.sessions.line_messages(handed["id"], handed["tool"], name, dirs, next_tool=tool)
                     delta, between = self.sessions.delta_messages(handed["id"], handed["tool"], tool, session, name, dirs) if resume else ([], [])
-                    if delta:
+                    if isinstance(handed_runs, Chat) and handed not in self.sessions.found and handed_runs.recent:
+                        last_switch = max((i for i, row in enumerate(handed_msgs[:-1]) if row["role"] == "switch"), default=-1)
+                        handed_msgs[last_switch + 1:-1] = handed_runs.recent
+                        first_text = handover(handed, handed_runs.recent, "") + "\n\n" + HANDOVER_ASK + "\n" + first_text
+                    elif delta:
                         first_text = resume_handover(handed, between, delta) + "\n\n" + HANDOVER_ASK + "\n" + first_text
                     else:
                         read = self.sessions.read(handed["id"], handed["tool"], handed["dir"], dirs)
                         first_text = handover(handed, read.get("messages", []), "") + "\n\n" + HANDOVER_ASK + "\n" + first_text
-                chat = open_chat(terminal, name, cwd, tool, launcher, self.wake, session, resume,
-                                 str(cfg.get("RemoteMaxMode") or ""),
-                                 mcp=self.peers.offer(tool, cwd, terminal))
-                chat.quotas_note = self.quotas.note
-                self.hear(chat)
+                def launch():
+                    chat = open_chat(terminal, name, cwd, tool, launcher, self.wake, session, resume, mode, self.policy,
+                                     mcp=None if mode == "read" else self.peers.offer(tool, cwd, terminal), model=model, effort=effort)
+                    chat.quotas_note = self.quotas.note
+                    self.hear(chat)
+                    return chat
+
+                if replacing:
+                    self.replacing[source.id] = op_id
+                    try:
+                        threading.Thread(target=self.replace_draft, args=(op, source, dirs[name], launch), daemon=False).start()
+                    except Exception:
+                        self.replacing.pop(source.id)
+                        raise
+                    return
+                chat = launch()
                 if handed_runs is not None:
+                    self.limits.clear(handed_runs)
                     handed_runs.kill()
                     self.terminals.pop(handed_runs.id, None)
                 if handed is not None:
@@ -5772,6 +6369,7 @@ class Agent:
                         chat.before(earlier_msgs, earlier_more)
                 if first_text:
                     chat.say(first_text, op_id)
+                    self.limits.clear(chat)
                 return
             argv = tool_argv(tool, launcher, session, history, str(cfg.get("RemoteMaxMode") or ""), fresh)
         self.terminals[terminal] = Live(terminal, name, cwd, 80, 24, argv, self.wake, tool, session)
@@ -5792,6 +6390,7 @@ class Agent:
             dirs, terminals = self.scan_want
             if dirs:
                 self.sessions.scan(dirs, terminals)
+                self.sessions.links.backfill(self.scan_wake.set)
         except Exception as exc:            # a store that cannot be read is never fatal
             say("对话列表读取失败：%s" % type(exc).__name__)
         finally:

@@ -134,6 +134,8 @@ public sealed partial class Teams {
         public Func<string, string> Changes;                                     // project -> what changed, in words
         public Func<string, string> Snapshot;                                    // project -> compact read-only workspace snapshot
         public Func<string, Quotas.Window[]> Limits;                             // tool -> its main windows still running
+        public readonly ToolPolicy Policy;
+        public Hands(ToolPolicy policy) { Policy = policy; }
         public Func<string[]> Available;                                         // chat-capable tools installed on this computer
         public Func<string, string, string, Worktrees.Created> MakeWorktree;     // project, teamId, tool -> Created
         public Func<string, string, string> WorktreeDiff;                        // worktreePath, baseCommit -> diff
@@ -221,12 +223,17 @@ public sealed partial class Teams {
             { "sessions", t.Sessions.ToDictionary(p => p.Key, p => p.Value.Tool + ":" + p.Value.Id) }, { "past", t.Past.Select(s => s.Tool + ":" + s.Id).ToArray() }, { "opened", t.Opened },
             { "log", t.Log.Select(s => new Dictionary<string, object> { { "at", s.At }, { "who", s.Who }, { "text", s.Text } }).ToArray() }
         }).ToArray();
+        string fresh = null;
         try {
             Directory.CreateDirectory(Path.GetDirectoryName(file));
-            string fresh = file + ".new";
+            fresh = file + ".new";
             File.WriteAllBytes(fresh, ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(all)), null, DataProtectionScope.CurrentUser));
             if (File.Exists(file)) File.Replace(fresh, file, null); else File.Move(fresh, file);
+            fresh = null;
         } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        finally {
+            if (fresh != null) try { if (File.Exists(fresh)) File.Delete(fresh); } catch { }
+        }
     }
     void Tell() { var told = Changed; if (told != null) try { told(); } catch (Exception) { } }
     static Seat SeatOf(string kept) {
@@ -330,7 +337,7 @@ public sealed partial class Teams {
     // ---- what the members are told (read by the models: changed only together with runs on the real tools)
     public static string Label(string tool) { return RemoteCli.Tool.LabelOf(tool); }
     /// Whether any main quota window has reached 100%.
-    public static bool IsExhausted(Quotas.Window[] windows) { return windows != null && windows.Any(w => Math.Round(w.Used) >= 100); }
+    public static bool IsExhausted(Quotas.Window[] windows) { return ToolPolicy.Rank(ToolPolicy.Usage(windows)) == 2; }
     static readonly Regex QuotaErrorPattern = new Regex(@"(hit your [\w\s-]{0,24}limit|rate[\s_-]*limit|usage[\s_-]*limit|quota|out of credits|credit balance|too many requests|\b429\b|overloaded|额度|限额|已达上限|额度用尽|额度已用完|额度用完)", RegexOptions.IgnoreCase);
     /// Whether a member's failure message indicates quota or rate-limit exhaustion.
     public static bool IsQuotaError(string text) { return !String.IsNullOrWhiteSpace(text) && QuotaErrorPattern.IsMatch(text); }
@@ -384,16 +391,18 @@ public sealed partial class Teams {
         var usable = new List<Tuple<string, double, int>>();
         for (int i = 0; i < candidates.Count; i++) {
             string t = candidates[i];
-            if (failed.ContainsKey(t)) continue;
-            var w = SafeLimits(t);
-            if (IsExhausted(w)) continue;
-            double score = w != null && w.Length > 0 ? w.Max(one => one.Used) : 50.0;
+            if (failed.ContainsKey(t) || !hands.Policy.Allows(t, true)) continue;
+            double used = ToolPolicy.Usage(SafeLimits(t));
+            int rank = ToolPolicy.Rank(used);
+            if (rank == 2) continue;
+            double score = rank == 1 ? Double.PositiveInfinity : used;
             usable.Add(Tuple.Create(t, score, i));
         }
         return usable.OrderBy(x => x.Item2).ThenBy(x => x.Item3).Select(x => x.Item1).FirstOrDefault();
     }
     static string ExtraRules(Team t) { return String.IsNullOrEmpty(t.Rules) ? "" : "\n\n【分工偏好】\n" + Cut(t.Rules, 1000); }
-    static string ContextBlock(Team t) { return String.IsNullOrEmpty(t.Context) ? "" : "\n\n## 前期已确认背景\n" + Fold(t.Context, 4000); }
+    static string ContextBlock(Team t) { return String.IsNullOrEmpty(t.Context) ? "" :
+        "\n\n## 原对话背景（仅供核对，历史答复和操作记录不代表用户已确认。按本轮要求处理，文件以项目中的最新版为准）\n" + Fold(t.Context, 6000); }
     static string SnapshotBlock(string snapshot) { return String.IsNullOrWhiteSpace(snapshot) ? "" : "\n\n## 工作区快照（只读）\n" + snapshot.Trim(); }
     public static string DiscussFirst(Team t, string tool, string snapshot = "") {
         return "【协作任务 · 方案讨论（只读）】目标：" + t.Goal + ContextBlock(t) + ExtraRules(t) + SnapshotBlock(snapshot)
@@ -414,9 +423,9 @@ public sealed partial class Teams {
     }
     /// The leader's first words: the goal, whom it may give work to, and how the work goes. How the tools are used is
     /// said by the tools themselves (Peers.cs), once.
-    public static string LeaderFirst(Team t, string snapshot = "") {
+    public static string LeaderFirst(Team t, string snapshot, ToolPolicy policy) {
         string crew = t.AutoRoster ? "成员由你按需要派，不写 tool 时电脑端按工作类型和剩余额度选 AI。"
-            : "用户指定的成员：" + String.Join("、", CrewOf(t).Select(s => Label(s.Tool) + (s.Model.Length > 0 ? " · " + s.Model : "") + (s.Effort.Length > 0 ? " · " + s.Effort : ""))) + "。只派给他们。";
+            : "用户指定的成员：" + String.Join("、", CrewOf(t).Where(s => policy.Allows(s.Tool)).Select(s => Label(s.Tool) + (s.Model.Length > 0 ? " · " + s.Model : "") + (s.Effort.Length > 0 ? " · " + s.Effort : ""))) + "。只派给他们。";
         return "【协作任务 · 领队】目标：" + t.Goal + ContextBlock(t) + ExtraRules(t) + SnapshotBlock(snapshot)
             + "\n\n你带几位 AI 完成这件事，用 delegate_task 派工。" + crew + LeaderGuide
             + (t.Discuss ? "\n\n用户希望先讨论再动手：先用只读子任务请成员各自给出方案要点，由你定下做法后再派实现。" : "");
@@ -430,9 +439,9 @@ public sealed partial class Teams {
         + "- 改动影响面大、有风险或你没把握时，派一位没有参与的 AI 只读审查；小改动你自己看过就行。\n"
         + "- 全部交回后，由你把各部分合起来，亲自跑一遍相关检查，小问题直接改好。\n\n"
         + "没有子任务在进行时你结束一轮，就表示任务做完了。最后一轮的回答是写给用户的：做成了什么、改了哪里、检查结果，以及需要用户决定的事。";
-    public static string PromotedLeaderFirst(Team t, bool inTurn) {
+    public static string PromotedLeaderFirst(Team t, bool inTurn, ToolPolicy policy) {
         return "【对话已转为协作任务 · 你担任领队】\n你保留刚才对话的全部内容，成员看不到它，派工时要把已经定下的方案、约束和关键文件写清楚。"
-            + (inTurn ? "现在就在本轮开始。" : "") + "\n\n" + LeaderFirst(t);
+            + (inTurn ? "现在就在本轮开始。" : "") + "\n\n" + LeaderFirst(t, "", policy);
     }
     public static string PromotedWriterFirst(Team t, bool inTurn) {
         return "【对话已转为协作任务 · 写审 · 你担任写手】\n目标：" + t.Goal + ExtraRules(t)
@@ -520,6 +529,7 @@ public sealed partial class Teams {
             if (hands.Available != null && tools.Except(hands.Available() ?? new string[0]).Any())
                 throw new ArgumentException("这台电脑不能让这个工具参与协作");
         }
+        foreach (string t in tools) hands.Policy.Require(t);
         object models; given.TryGetValue("models", out models);
         object efforts; given.TryGetValue("efforts", out efforts);
         var team = new Team {
@@ -599,11 +609,11 @@ public sealed partial class Teams {
         }
 
         string role = team.Mode == "review" ? "writer" : "leader";
-        Open(team, role, team.Tools[0], team.Mode == "review" ? WriterFirst(team, "", snapshot) : LeaderFirst(team, snapshot), false, null);
+        Open(team, role, team.Tools[0], team.Mode == "review" ? WriterFirst(team, "", snapshot) : LeaderFirst(team, snapshot, hands.Policy), false, null);
         return Of(team.Id);
     }
 
-    /// Promotes an existing live conversation (`source`) in-place into a `lead` or `review` collaboration task,
+    /// Promotes an existing live conversation (`source`) in-place into a `lead`, `review` or `panel` collaboration task,
     /// binding its terminal and session as `leader` (for `lead`) or `writer` (for `review`) while preserving all prior
     /// context. When `source.InTurn` is true (triggered mid-turn via MCP), `initialPrompt` is returned to be handed
     /// back as the MCP tool result without sending a second turn; otherwise `initialPrompt` is delivered immediately.
@@ -636,7 +646,7 @@ public sealed partial class Teams {
         string firstRole = team.Mode == "lead" ? "leader" : "writer";
         initialPrompt = team.Mode == "panel" ? PanelIntro : team.Mode == "review"
             ? PromotedWriterFirst(team, source.InTurn)
-            : PromotedLeaderFirst(team, source.InTurn);
+            : PromotedLeaderFirst(team, source.InTurn, hands.Policy);
 
         lock (gate) {
             var same = items.FirstOrDefault(t => t.Id == team.Id);
@@ -908,6 +918,7 @@ public sealed partial class Teams {
     public Team Swap(string id, string role, string newTool, string note = "", string model = null, string effort = null) {
         role = (role ?? "").Trim();
         newTool = (newTool ?? "").Trim().ToLowerInvariant();
+        hands.Policy.Require(newTool);
         note = (note ?? "").Trim();
         if (model != null) model = model.Trim();
         if (effort != null) effort = effort.Trim().ToLowerInvariant();
@@ -1195,7 +1206,7 @@ public sealed partial class Teams {
             board = BoardWords(team);
             recent = String.Join("\n\n", team.Log.Skip(Math.Max(0, team.Log.Count - 10)).Select(s => "[" + s.Who + "] " + Cut(s.Text, 800)));
         }
-        return LeaderFirst(team) + extra + board
+        return LeaderFirst(team, "", hands.Policy) + extra + board
             + (recent.Length > 0 ? "\n\n## 此前进展\n" + Cut(recent, 8000) : "")
             + (changes.Length > 0 ? "\n\n## 当前工作区改动\n" + Cut(changes, 16000) : "");
     }
@@ -1398,17 +1409,24 @@ public sealed partial class Teams {
         }
         Open(team, role, tool, words, read, folderOverride, attachments, true, fallbackWords);
     }
+    void AppendLogLocked(Team team, string who, string text) {
+        team.Log.Add(new Step { At = Now(), Who = who, Text = CutKeepingAttachments(text, 4000) });
+        if (team.Log.Count > 200) team.Log.RemoveRange(0, team.Log.Count - 200);
+    }
     void Log(Team team, string who, string text) {
         lock (gate) {
-            team.Log.Add(new Step { At = Now(), Who = who, Text = CutKeepingAttachments(text, 4000) });
-            if (team.Log.Count > 200) team.Log.RemoveRange(0, team.Log.Count - 200);
+            AppendLogLocked(team, who, text);
             Save();
         }
         Tell();
     }
     void End(Team team, string state, string note) {
-        lock (gate) { team.State = state; team.Note = note; team.Awaited.Clear(); Save(); }
-        Log(team, "结果", note);
+        lock (gate) {
+            team.State = state; team.Note = note; team.Awaited.Clear();
+            AppendLogLocked(team, "结果", note);
+            Save();
+        }
+        Tell();
     }
 
     /// A member's turn ended (Chat.Turned): what it said is passed on by the team's way of working.
@@ -1653,9 +1671,9 @@ public sealed partial class Teams {
             team.Note = "已到 " + team.Round + " 轮，" + why + "：点“继续”追加一轮";
             team.Awaited.Clear();
             foreach (string role in held.Keys) team.Awaited.Add(role);
+            AppendLogLocked(team, "结果", team.Note);
             Save();
         }
-        Log(team, "结果", team.Note);
         Tell();
     }
     /// One more round for a review whose rounds were spent: the findings kept go to the writer, with the owner's

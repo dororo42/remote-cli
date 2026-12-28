@@ -1,3 +1,5 @@
+import '../../../web/ui/tool-policy.js';
+
 export interface RouteEntry {
   kind: 'lan' | 'tailscale' | 'tunnel' | 'own' | 'public' | string;
   url: string;
@@ -26,10 +28,19 @@ export interface QuotaWindow {
   group?: string;
 }
 
+export interface QuotaBilling {
+  type: 'api' | 'credits' | string;
+  balance?: string | number;
+  unit?: string;
+  unlimited?: boolean;
+}
+
 export interface QuotaEntry {
   tool: string;
   at: number;
   windows: QuotaWindow[];
+  why?: string;
+  billing?: QuotaBilling | null;
   note?: string;
   plan?: string;
 }
@@ -82,7 +93,38 @@ export interface ChainEntry {
   last?: { at: number; ok: boolean; note?: string } | null;
 }
 
+export interface LimitStatus {
+  tool: string;
+  state: 'paused' | 'waiting' | 'switching' | 'failed';
+  run: string;
+  resets: number;
+  suggest: string;
+  remaining: number;
+  auto: boolean;
+  target: string;
+  error: string;
+}
+
+export type ToolMode = 'auto' | 'manual' | 'off';
+export type ToolState = 'missing' | 'signed_out' | 'ready';
+export type ToolPolicy = Record<string, { mode: ToolMode; state: ToolState }>;
+
+declare global {
+  var RemoteToolPolicy: {
+    limitText(limit: LimitStatus, label: (tool: string) => string): string;
+    modes: Record<ToolMode, string>;
+    states: Record<ToolState, string>;
+    visible(device: DeviceInfo | null, tool: string): boolean;
+    automatic(device: DeviceInfo | null, tool: string): boolean;
+    summary(device: DeviceInfo | null, tool: string): string;
+    selected(device: DeviceInfo | null, tool: string): string;
+  };
+}
+export const toolPolicy = globalThis.RemoteToolPolicy;
+
 export interface DeviceInfo {
+  limit_auto?: boolean;
+  tool_policy?: ToolPolicy;
   online: boolean;
   enabled: boolean;
   version?: string;
@@ -100,7 +142,22 @@ export interface DeviceInfo {
   routes?: RouteEntry[];
 }
 
+export interface TaskLink {
+  parent_tool?: string;
+  parent_session?: string;
+  task_id: string;
+  title?: string;
+  state: string;
+  said?: string;
+  started?: number;
+  ended?: number;
+}
+
 export interface TerminalEntry {
+  child?: TaskLink;
+  limit?: LimitStatus;
+  empty?: boolean;
+  replaces?: string;
   id: string;
   tool: string;
   dir: string;
@@ -130,6 +187,10 @@ export interface TerminalEntry {
   team?: string;
   worktree?: string;
   branch?: string;
+  /** Canonical logical conversation id shared across in-place AI/model switches. */
+  thread_id?: string;
+  /** Ordered AI/model transitions in this logical conversation when switched in-place. */
+  chain?: Array<{ tool: string; model?: string }>;
   /** A task another conversation gave out: that conversation's terminal, and the task's id. */
   parent?: string;
   task?: string;
@@ -143,6 +204,7 @@ export interface SessionAsk {
 }
 
 export interface SessionEntry {
+  child?: TaskLink;
   id: string;
   tool: string;
   dir: string;
@@ -165,6 +227,10 @@ export interface SessionEntry {
   ask?: SessionAsk | null;
   last?: string;
   team?: string;
+  /** Canonical logical conversation id shared across in-place AI/model switches. */
+  thread_id?: string;
+  /** Ordered AI/model transitions in this logical conversation when switched in-place. */
+  chain?: Array<{ tool: string; model?: string }>;
   transport?: string;
   turn?: string;
   ways?: Record<string, string> | null;
@@ -209,6 +275,9 @@ export interface ChatMessageItem {
 }
 
 export interface TaskCard {
+  record?: { key: string; session: string; project: string; folder: string };
+  result?: string;
+  kind?: string;
   task_id: string;
   tool: string;
   title: string;

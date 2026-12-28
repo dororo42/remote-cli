@@ -48,22 +48,63 @@ public sealed class ExternalRoots {
 }
 
 internal sealed class ProcessCommands {
+    const int MaxFilteredPids = 200;
     readonly Dictionary<int, Tuple<long, string>> commands = new Dictionary<int, Tuple<long, string>>();
-    readonly Func<int, string> query;
-    internal ProcessCommands(Func<int, string> query = null) { this.query = query ?? CommandOf; }
-    static string CommandOf(int pid) {
-        using (var search = new ManagementObjectSearcher("SELECT CommandLine FROM Win32_Process WHERE ProcessId=" + pid))
-        using (var rows = search.Get()) foreach (ManagementObject row in rows) using (row) return Convert.ToString(row["CommandLine"]);
-        return "";
+    readonly Func<int[], Dictionary<int, string>> query;
+    readonly Func<int, long> startedUtc;
+    internal ProcessCommands(Func<int[], Dictionary<int, string>> query = null, Func<int, long> startedUtc = null) {
+        this.query = query ?? Query;
+        this.startedUtc = startedUtc ?? ProcessSnapshot.StartedUtc;
+    }
+    static Dictionary<int, string> Query(int[] pids) {
+        var result = new Dictionary<int, string>();
+        var requested = new HashSet<int>(pids);
+        string sql = "SELECT ProcessId, CommandLine FROM Win32_Process";
+        // Long OR chains can exceed the WMI query quota.
+        if (requested.Count <= MaxFilteredPids)
+            sql += " WHERE " + String.Join(" OR ", requested.Select(pid => "ProcessId=" + pid));
+        using (var search = new ManagementObjectSearcher(sql))
+        using (var rows = search.Get()) foreach (ManagementObject row in rows) using (row) {
+            try {
+                int pid = Convert.ToInt32(row["ProcessId"]);
+                if (requested.Contains(pid)) result[pid] = Convert.ToString(row["CommandLine"]);
+            }
+            catch (ManagementException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (System.Runtime.InteropServices.COMException) { }
+        }
+        return result;
     }
     internal string Read(int pid, long started) {
-        if (started <= 0) return "";
+        var entry = new ProcessSnapshot.Entry { Pid = pid, Started = started };
+        Read(new[] { entry });
+        return entry.CommandLine;
+    }
+    internal void Read(IList<ProcessSnapshot.Entry> entries) {
+        var missing = new List<ProcessSnapshot.Entry>();
         lock (commands) {
-            Tuple<long, string> saved;
-            if (commands.TryGetValue(pid, out saved) && saved.Item1 == started) return saved.Item2;
-            var text = query(pid);
-            commands[pid] = Tuple.Create(started, text);
-            return text;
+            foreach (var entry in entries) {
+                entry.CommandLine = "";
+                if (entry.Started <= 0) continue;
+                Tuple<long, string> saved;
+                if (commands.TryGetValue(entry.Pid, out saved) && saved.Item1 == entry.Started)
+                    entry.CommandLine = saved.Item2;
+                else missing.Add(entry);
+            }
+        }
+        if (missing.Count == 0) return;
+        Dictionary<int, string> result;
+        try { result = query(missing.Select(e => e.Pid).ToArray()); }
+        catch (ManagementException) { return; }
+        catch (UnauthorizedAccessException) { return; }
+        catch (System.Runtime.InteropServices.COMException) { return; }
+        foreach (var entry in missing) {
+            string text;
+            if (!result.TryGetValue(entry.Pid, out text)) continue;
+            // The PID may have changed hands while WMI was reading the batch.
+            if (startedUtc(entry.Pid) != entry.Started) continue;
+            entry.CommandLine = text ?? "";
+            lock (commands) commands[entry.Pid] = Tuple.Create(entry.Started, entry.CommandLine);
         }
     }
     internal void Retain(HashSet<int> live) {
@@ -101,21 +142,19 @@ public sealed class ProcessSnapshot {
             if (InterestingNames.Contains(name)) list.Add(new Entry { Pid = pid, ParentPid = parent, Name = name });
         });
         commands.Retain(new HashSet<int>(list.Select(e => e.Pid)));
-        foreach (var entry in list) {
-            try { entry.CommandLine = commands.Read(entry.Pid, ResolveStartedUtc(entry)); }
-            catch (ManagementException) { } catch (UnauthorizedAccessException) { } catch (System.Runtime.InteropServices.COMException) { }
-        }
+        foreach (var entry in list) ResolveStartedUtc(entry);
+        commands.Read(list);
         return new ProcessSnapshot(list);
     }
 
     public static long ResolveStartedUtc(Entry entry) {
         if (entry == null) return 0;
-        if (entry.Started > 0) return entry.Started;
+        if (entry.Started <= 0) entry.Started = StartedUtc(entry.Pid);
+        return entry.Started;
+    }
+    internal static long StartedUtc(int pid) {
         try {
-            using (var proc = Process.GetProcessById(entry.Pid)) {
-                entry.Started = proc.StartTime.ToUniversalTime().ToFileTimeUtc();
-                return entry.Started;
-            }
+            using (var proc = Process.GetProcessById(pid)) return proc.StartTime.ToUniversalTime().ToFileTimeUtc();
         } catch { return 0; }
     }
 }
@@ -124,6 +163,8 @@ public sealed class ProcessSnapshot {
 /// double-checked process takeover for all non-Claude/Codex/Agy CLI tools.
 /// Holds per-instance state (isolated ForeignSqlite client) with no mutable global state.
 public sealed class ExternalSessions {
+    // The agent filters worker records before counting ordinary conversations.
+    internal int ProjectLimit = 15;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
     static readonly Regex SharedServerRe = new Regex(
         @"(?:^|\s)(?:acp|app-server|mcp-server|serve|daemon|web|headless|server)(?:\s|$)|--acp\b|--mcp\b|--mode\s+rpc\b",
@@ -426,10 +467,10 @@ public sealed class ExternalSessions {
     }
 
     /// Inspects one Qoder session metadata JSON (`~/.qoder/sessions/*.json`), mirroring ClaudeSessions.Inspect.
-    public static ExternalOwner InspectQoderRecord(string file, Dictionary<int, int> parents = null) {
+    public static ExternalOwner InspectQoderRecord(string file, Dictionary<int, int> parents = null, Dictionary<string, object> preloaded = null) {
         var result = new ExternalOwner { Known = true, Reason = "无法核实 Qoder 会话，请先在原终端结束后重试" };
         try {
-            var record = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
+            var record = preloaded ?? Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
             if (record == null) return result;
             int pid;
             if (!Int32.TryParse(GetStr(record, "pid"), out pid) || pid <= 0) return result;
@@ -472,17 +513,14 @@ public sealed class ExternalSessions {
         try {
             foreach (string file in Directory.GetFiles(folder, "*.json")) {
                 try {
-                    if (!String.IsNullOrEmpty(sessionFilter)) {
-                        string text = File.ReadAllText(file, Encoding.UTF8);
-                        if (text.IndexOf(sessionFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                    }
-                    var owner = InspectQoderRecord(file, parents);
-                    if (owner.Live) {
-                        var rec = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(file, Encoding.UTF8));
-                        string sid = GetStr(rec, "sessionId");
-                        if (String.IsNullOrEmpty(sessionFilter) || String.Equals(sid, sessionFilter, StringComparison.OrdinalIgnoreCase))
-                            live.Add(new KeyValuePair<string, ExternalOwner>(sid, owner));
-                    }
+                    string text = File.ReadAllText(file, Encoding.UTF8);
+                    if (!String.IsNullOrEmpty(sessionFilter) && text.IndexOf(sessionFilter, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    var rec = Json.Deserialize<Dictionary<string, object>>(text);
+                    if (rec == null) continue;
+                    string sid = GetStr(rec, "sessionId");
+                    if (!String.IsNullOrEmpty(sessionFilter) && !String.Equals(sid, sessionFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                    var owner = InspectQoderRecord(file, parents, rec);
+                    if (owner.Live) live.Add(new KeyValuePair<string, ExternalOwner>(sid, owner));
                 } catch { }
             }
         } catch { }
@@ -692,7 +730,7 @@ public sealed class ExternalSessions {
                 var folder = new DirectoryInfo(Path.Combine(QoderHome, "projects", TerminalAgent.ProjectFolder(dir.Value)));
                 if (!folder.Exists) continue;
                 var recent = folder.GetFiles("*.jsonl").OrderByDescending(f => f.LastWriteTimeUtc).ToArray();
-                var recentNames = new HashSet<string>(recent.Take(15).Select(f => f.Name));
+                var recentNames = new HashSet<string>(recent.Take(ProjectLimit).Select(f => f.Name));
                 foreach (FileInfo file in recent.Where(f => recentNames.Contains(f.Name) || openById.ContainsKey(Path.GetFileNameWithoutExtension(f.Name)))) {
                     string id = Path.GetFileNameWithoutExtension(file.Name);
                     if (!Tool.Qoder.ValidSession(id)) continue;
@@ -779,7 +817,7 @@ public sealed class ExternalSessions {
             if (matchedProject == null && !owner.Live) continue;
             if (matchedProject != null && !owner.Live) {
                 int count; countsByProject.TryGetValue(matchedProject, out count);
-                if (count >= 15) continue;
+                if (count >= ProjectLimit) continue;
                 countsByProject[matchedProject] = count + 1;
             }
             long createdMs = GetLong(row, "time_created");
@@ -899,7 +937,7 @@ public sealed class ExternalSessions {
                     string id = ExtractPiSessionId(head, file.Name);
                     if (!Tool.Pi.ValidSession(id)) continue;
                     var owner = Inspect("pi", id, file.FullName, parents, snap);
-                    if (!owner.Live && count >= 15) continue;
+                    if (!owner.Live && count >= ProjectLimit) continue;
                     if (!owner.Live) count++;
                     string title = ExtractPiTitle(head);
                     bool named = title.Length > 0;
@@ -1013,7 +1051,7 @@ public sealed class ExternalSessions {
                 if (matchedProject == null && !owner.Live) continue;
                 if (matchedProject != null && !owner.Live) {
                     int count; countsByProject.TryGetValue(matchedProject, out count);
-                    if (count >= 15) continue;
+                    if (count >= ProjectLimit) continue;
                     countsByProject[matchedProject] = count + 1;
                 }
                 bool named = title.Length > 0;
@@ -1082,7 +1120,7 @@ public sealed class ExternalSessions {
                     if (effectiveProject == null && !owner.Live) continue;
                     if (effectiveProject != null && !owner.Live) {
                         int count; countsByProject.TryGetValue(effectiveProject, out count);
-                        if (count >= 15) continue;
+                        if (count >= ProjectLimit) continue;
                         countsByProject[effectiveProject] = count + 1;
                     }
                     bool named = title.Length > 0;
@@ -1186,7 +1224,7 @@ public sealed class ExternalSessions {
                 if (matchedProject == null && !owner.Live) continue;
                 if (matchedProject != null && !owner.Live) {
                     int count; countsByProject.TryGetValue(matchedProject, out count);
-                    if (count >= 15) continue;
+                    if (count >= ProjectLimit) continue;
                     countsByProject[matchedProject] = count + 1;
                 }
                 string prompt = Transcripts.Tidy(GetStr(meta, "prompt"));
@@ -1238,7 +1276,7 @@ public sealed class ExternalSessions {
                 if (matchedProject == null && !owner.Live) continue;
                 if (matchedProject != null && !owner.Live) {
                     int count; countsByProject.TryGetValue(matchedProject, out count);
-                    if (count >= 15) continue;
+                    if (count >= ProjectLimit) continue;
                     countsByProject[matchedProject] = count + 1;
                 }
                 string rawTitle = GetStr(meta, "title");
@@ -1278,7 +1316,7 @@ public sealed class ExternalSessions {
                     string id = Path.GetFileNameWithoutExtension(file.Name);
                     if (!Tool.Cursor.ValidSession(id)) continue;
                     var owner = Inspect("cursor", id, file.FullName, parents, snap);
-                    if (!owner.Live && count >= 15) continue;
+                    if (!owner.Live && count >= ProjectLimit) continue;
                     if (!owner.Live) count++;
                     string head = "";
                     try { head = Transcripts.ReadPart(file.FullName, false, 32 * 1024); } catch { }

@@ -11,20 +11,27 @@
 (() => {
   'use strict';
   const { ui } = window.RemoteSheet;
-  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI' };
+  const { TOOLS, mark } = window.RemoteWork;
   const tint = tool => ['claude', 'agy'].includes(tool) ? tool : 'codex';
-  let catalog = null, asking = null;
-  // the models each tool offers, as the computer lists them (`team_models`); refreshed when pickers open
-  function models(work, force) {
+  let catalog = null;
+  const pending = new Map();
+  function models(work, force, selected) {
     if (!work.has('teams-models')) return Promise.resolve(catalog);
-    if (!force && catalog) return Promise.resolve(catalog);
-    if (!asking) {
-      const payload = force && catalog ? { refresh: true } : undefined;
-      asking = work.work('team_models', payload)
-        .then(answer => { catalog = window.RemoteTeamDefaults.normalizeModels(answer.models); return catalog; })
-        .catch(() => catalog).finally(() => { asking = null; });
+    const tool = window.RemoteToolPolicy.selected(work.data?.device, selected);
+    if (!force && catalog && (!tool || catalog[tool])) return Promise.resolve(catalog);
+    if (!pending.has(tool)) {
+      const payload = tool ? { tool } : {};
+      if (force) payload.refresh = true;
+      pending.set(tool, work.work('team_models', payload).then(answer => {
+        if (tool && !answer.models?.[tool]) work.toast('请更新电脑端和中转后再读取模型');
+        catalog = { ...catalog, ...window.RemoteTeamDefaults.normalizeModels(answer.models) };
+        return catalog;
+      }).catch(() => {
+        if (tool) work.toast('未读到模型，请检查连接');
+        return catalog;
+      }).finally(() => pending.delete(tool)));
     }
-    return asking;
+    return pending.get(tool);
   }
   const effortName = effort => (window.RemoteTeamDefaults.EFFORT_LABELS || {})[effort] || effort;
   const defaults = () => window.RemoteTeamDefaults || null;
@@ -36,10 +43,9 @@
       build(p) {
         if (!state.asked) {
           state.asked = true;
-          work.ensure().then(() => work.member(conv.terminal)).then(member => { state.member = member; }, () => { state.member = null; }).then(p.refresh);
-          models(work, true).then(p.refresh);
+          work.ensure().then(() => { models(work, false, conv.tool).then(p.refresh); return work.member(conv.terminal); }).then(member => { state.member = member; }, () => { state.member = null; }).then(p.refresh);
         }
-        p.body.append(ui.who({ icon: conv.tool, tint: tint(conv.tool), title: conv.title || TOOLS[conv.tool] || '对话',
+        p.body.append(ui.who({ icon: mark(conv.tool), tint: tint(conv.tool), title: conv.title || TOOLS[conv.tool] || '对话',
           line: (TOOLS[conv.tool] || conv.tool) + (conv.dir ? ' · ' + conv.dir : '') }));
         if (state.member === undefined) { p.body.append(ui.loading(), ui.loading()); return; }
         const list = (catalog && catalog[conv.tool]) || [];
@@ -92,8 +98,7 @@
       build(p) {
         if (!state.asked) {
           state.asked = true;
-          work.ensure().then(() => work.member(conv.terminal)).then(member => { state.member = member; }, () => { state.member = null; }).then(p.refresh);
-          models(work, true).then(p.refresh);
+          work.ensure().then(() => { models(work, false, conv.tool).then(p.refresh); return work.member(conv.terminal); }).then(member => { state.member = member; }, () => { state.member = null; }).then(p.refresh);
         }
         const list = (catalog && catalog[conv.tool]) || [];
         const dev = (work.data && work.data.device) || {};
@@ -108,7 +113,7 @@
         ];
         if (conv.tool !== 'agy' && state.mode && d) summaryParts.push(d.modeLabel(state.mode, true));
         p.body.append(ui.who({
-          icon: conv.tool, tint: tint(conv.tool),
+          icon: mark(conv.tool), tint: tint(conv.tool),
           title: TOOLS[conv.tool] || conv.tool,
           line: summaryParts.join(' · ')
         }));

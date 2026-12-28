@@ -71,9 +71,9 @@ public sealed class PiChat : Chat {
 
     public override void Stop() {
         lock (gate) {
+            if (stopping) return;
             if (!streaming && Status != "busy" && Status != "confirm") throw new InvalidOperationException("它现在没有在执行");
             stopping = true;
-            pending.Clear();
         }
         WithdrawPendingAsks();
         SendCommand("abort", null);
@@ -129,12 +129,14 @@ public sealed class PiChat : Chat {
             else NotifyModelsObserved(choices);
             return;
         }
-        if (cmd == "get_state" && ok && data != null) {
+        if (cmd == "get_state" && (!ok || data == null)) { Opened(false); return; }
+        if (cmd == "get_state") {
             string sid = Text(data, "sessionId");
             if (sid.Length > 0) Known(sid);
             bool busy = true.Equals(At(data, "isStreaming"));
             streaming = busy;
             State(busy ? "busy" : "idle");
+            Opened(!busy);
             return;
         }
         if ((cmd == "prompt" || cmd == "steer") && !ok) {
@@ -282,15 +284,13 @@ public sealed class PiChat : Chat {
             var batch = new List<Queued>();
             while (pending.Count > 0) batch.Add(pending.Dequeue());
             var texts = new List<string>();
-            string firstId = "";
             foreach (var one in batch) {
                 string piece = Attachments.WithText(one.Text, one.Attachments);
                 if (piece.Length > 0) texts.Add(piece);
-                if (firstId.Length == 0 && one.Id.Length > 0) firstId = one.Id;
             }
             if (texts.Count > 0) {
                 string merged = String.Join("\n\n", texts.ToArray());
-                var extra = firstId.Length > 0 ? new Dictionary<string, object> { { "op", firstId } } : null;
+                var extra = Receipt(batch.ConvertAll(one => one.Id));
                 Item("u" + Guid.NewGuid().ToString("N").Substring(0, 12), "user", merged, extra);
                 streaming = true;
                 State("busy");

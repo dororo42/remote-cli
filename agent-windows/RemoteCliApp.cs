@@ -26,7 +26,7 @@ namespace RemoteCli {
 /// The program on the computer: a small window and a tray icon around the relay, the optional tunnel and the
 /// terminal agent. Everything it starts ends when it exits.
 public sealed partial class App : Form {
-    internal const string Version = "2.4.3";
+    internal const string Version = "2.5.0";
     // cloudflared pinned to one release, checked against the sha256 Cloudflare publishes
     // for the artifact (the digest field of the release API, cross-checked 2026-10-12).
     const string TunnelDownload = "https://github.com/cloudflare/cloudflared/releases/download/2026.10.0/cloudflared-windows-amd64.exe";
@@ -918,11 +918,35 @@ public sealed partial class App : Form {
                 () => ToolInstaller.Show(desktopConsole != null && !desktopConsole.IsDisposed ? (Form)desktopConsole : (Form)this, dataDir),
                 SyncSkinFromConsole,
                 SaveConsoleBounds);
+            desktopConsole.ProjectFiles = DesktopProjectFiles;
         }
         desktopConsole.Show();
         if (desktopConsole.WindowState == FormWindowState.Minimized) desktopConsole.WindowState = FormWindowState.Normal;
         desktopConsole.Activate();
         return desktopConsole;
+    }
+    sealed class DesktopFileRequest {
+        public string dir { get; set; }
+        public string action { get; set; }
+        public string[] paths { get; set; }
+    }
+    void DesktopProjectFiles(string origin, string message) {
+        // Native shell operations belong exclusively to this computer's own loopback console.
+        if (!localRelayUp || localRelayPort <= 0 || origin != "http://127.0.0.1:" + localRelayPort || agent == null) return;
+        try {
+            var request = json.Deserialize<DesktopFileRequest>(message);
+            string root;
+            if (request == null || String.IsNullOrEmpty(request.dir) ||
+                !agent.ProjectFolders().TryGetValue(request.dir, out root)) throw new ArgumentException();
+            string[] paths = FileOperations.ShellPaths(root, request.action, request.paths);
+            if (request.action == "copy") {
+                var list = new System.Collections.Specialized.StringCollection();
+                list.AddRange(paths);
+                Clipboard.SetFileDropList(list);
+            } else Process.Start(FileOperations.ExplorerStart(paths[0], request.action == "reveal"));
+        } catch (Exception) {
+            desktopConsole.ShowToast("无法交给 Windows 资源管理器，请检查文件是否仍在项目中、剪贴板是否被占用", true);
+        }
     }
     void PickFolderFromConsole() {
         IWin32Window owner = desktopConsole != null && !desktopConsole.IsDisposed && desktopConsole.Visible ? (IWin32Window)desktopConsole : this;

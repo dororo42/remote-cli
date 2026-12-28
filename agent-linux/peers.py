@@ -6,6 +6,9 @@ Peer chats are opened without MCP so consultation never recurses, their permissi
 answered automatically (reads allowed, everything else denied), and all peer chats and
 temporary config files are disposed when the caller chat ends.
 
+A question is worked on by a thread of its own for as long as the AI asked needs (`Question`). A call that has waited
+`timeout_seconds` is given its number, and `ask_result` fetches the answer (agent-windows/Consultations.cs).
+
 A conversation the phone runs may also hand work to another AI (`delegate_task`, `task_send`, `task_status`,
 `task_cancel`, `task_answer`, kept by delegations.py); a conversation that is such a task is not offered them.
 
@@ -23,14 +26,20 @@ import threading
 import time
 
 import crew
+import tool_policy
 import delegations as delegations_mod
 
 SERVER_NAME = "remote_ai"
 TOOL_NAME = "ask_ai"
+RESULT_NAME = "ask_result"
 TASK_TOOLS = (delegations_mod.DELEGATE, delegations_mod.SEND, delegations_mod.STATUS, delegations_mod.CANCEL, delegations_mod.ANSWER)
-TOOL_NAMES = (TOOL_NAME,) + TASK_TOOLS
+TOOL_NAMES = (TOOL_NAME, RESULT_NAME) + TASK_TOOLS
 MCP_FLAG = "--mcp"
-DEFAULT_TIMEOUT_SECONDS = 240
+DEFAULT_TIMEOUT_SECONDS = 240       # how long one call waits
+QUIET_SECONDS = 30 * 60             # without any event from the AI asked, before it is taken to be stuck
+STOP_PATIENCE = 10
+KEPT_ANSWERS = 20                   # ended questions kept, so that an answer lost on its way can be fetched again
+PARTIAL_CHARS = 1500
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 MAX_QUESTION_CHARS = 16000
 MAX_ANSWER_CHARS = 24000
@@ -78,6 +87,9 @@ def step_of(tool, given):
     word = lambda key: str(given.get(key) or "")
     if tool == TOOL_NAME:
         return step_title(word("tool"), word("question")), word("question")
+    if tool == RESULT_NAME:
+        who = peers_label(word("ask_id").rpartition("-")[0]) or "其他 AI"
+        return "停止请教 " + who if given.get("stop") is True else "等待 " + who + " 的回答", ""
     if tool == delegations_mod.DELEGATE:
         title = word("title").strip() or next((l.strip() for l in word("task").replace("\r\n", "\n").split("\n") if l.strip()), "")
         if len(title) > 60:
@@ -95,11 +107,9 @@ def step_of(tool, given):
 
 
 def peers_label(tool, labels=None):
-    known = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity CLI", "opencode": "OpenCode",
-             "qoder": "Qoder", "cline": "Cline", "pi": "Pi"}
-    if labels:
-        known.update(labels)
-    return known.get(tool, tool)
+    # A saved card may have come from another platform.
+    fallback = "Antigravity CLI" if tool == "agy" else tool
+    return (labels or {}).get(tool, tool_policy.LABELS.get(tool, fallback))
 
 
 def read_frame(stream):
@@ -130,23 +140,73 @@ class McpServer:
     """The MCP server a chat is offered: what the tool is told to launch, and what is undone
     when the conversation ends."""
 
-    def __init__(self, name, command, args, config_file, on_dispose=None):
+    def __init__(self, name, command, args, config_file, on_dispose=None, on_stopped=None):
         self.name, self.command, self.args = name, command, args
         self.config_file = config_file
-        self.on_dispose = on_dispose
+        self.on_dispose, self.on_stopped = on_dispose, on_stopped
+
+    def stopped(self):
+        """The conversation was stopped by its person: what it had begun through this server ends too."""
+        if self.on_stopped:
+            self.on_stopped()
 
     def dispose(self):
         if self.on_dispose:
             self.on_dispose()
 
 
+class Question:
+    """One question put to another AI: worked on by a thread of its own, waited for by any number of calls."""
+
+    def __init__(self, tool, label, text, fresh):
+        self.id = tool + "-" + secrets.token_hex(4)
+        self.tool, self.label, self.text, self.fresh = tool, label, text, fresh
+        self.asked = time.time()
+        self.ended = threading.Event()
+        self.stop_why = ""
+        self.ok, self.result = False, ""
+        self.partial = ""
+
+    def end(self, ok, result):
+        if not self.ended.is_set():
+            self.ok, self.result = ok, result
+            self.ended.set()
+
+    def fail(self, why):
+        """An end without an answer: why, and what had been written until then."""
+        self.end(False, why + ("\n\n中断前已写出的部分：\n" + self.partial if self.partial else ""))
+
+    def still_working(self):
+        spent = int(time.time() - self.asked)
+        partial = self.partial
+        if len(partial) > PARTIAL_CHARS:
+            partial = "…" + partial[-PARTIAL_CHARS:]
+        return ("【对方仍在工作，没有被打断】" + self.label + " 还没答完（已用 " + ("%d 分 " % (spent // 60) if spent >= 60 else "") + "%d 秒" % (spent % 60) +
+                "）。ask_id：" + self.id + "\n请调用 ask_result，ask_id 填 " + self.id +
+                "，它会等到对方答完再返回；仍未答完就再调用一次。不要重复提问，拿到完整回答前不要当作对方已经答复。" +
+                ("\n\n目前已写出的部分（未完）：\n" + partial if partial else ""))
+
+    def page(self, offset):
+        """The result from offset on, as much as one call gives, and how to fetch what follows."""
+        rest = self.result[max(0, offset):]
+        if len(rest) <= MAX_ANSWER_CHARS:
+            return rest
+        part = rest[:MAX_ANSWER_CHARS]
+        line = part.rfind("\n")
+        if line > len(part) // 2:
+            part = part[:line + 1]
+        following = max(0, offset) + len(part)
+        return (part.rstrip() + "\n\n…（全文 %d 字，以上到第 %d 字。取后文：调用 ask_result，ask_id 填 %s，offset 填 %d）"
+                % (len(self.result), following, self.id, following))
+
+
 class Peers:
     """The seats of this machine, and the Unix-domain socket that serves them."""
 
-    def __init__(self, sock_path, find_tool, quota_of=None, config_dir="", labels=None,
+    def __init__(self, sock_path, policy, quota_of=None, config_dir="", labels=None,
                  open_read_only=None, chat_tools=("claude", "codex"), bridge_script=None, delegations=None):
         self.path = sock_path
-        self.find_tool = find_tool or (lambda tool: None)
+        self.policy = policy
         self.quota_of = quota_of or (lambda tool: [])
         self.config_dir = config_dir
         self.labels = labels or {}
@@ -154,7 +214,7 @@ class Peers:
         self.chat_tools = tuple(chat_tools)
         self.bridge_script = os.path.abspath(bridge_script or sys.argv[0])
         self.delegations = delegations
-        self.timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+        self.timeout_seconds, self.quiet_seconds = DEFAULT_TIMEOUT_SECONDS, QUIET_SECONDS
         self.gate = threading.RLock()
         self.seats = {}
         self.disposed = False
@@ -172,21 +232,21 @@ class Peers:
     def offer(self, caller_tool, folder, terminal="", child=False):
         """Offers `ask_ai` to a conversation of caller_tool working in folder, and to one the phone runs (`terminal`)
         that is no task itself (`child`) the task tools. None when there is nothing to offer."""
-        tasks = self.delegations is not None and bool(terminal) and not child and bool(self.available_tools())
+        tasks = self.delegations is not None and bool(terminal) and not child
         if self.disposed or not folder or not (self.available_peers(caller_tool) or tasks):
             return None
         token = secrets.token_hex(16)
         command, args = self.bridge_command(token)
         config_file = self._write_claude_config(token, command, args)
         seat = {"token": token, "caller_tool": caller_tool or "", "folder": folder, "terminal": terminal or "", "child": bool(child),
-                "config_file": config_file, "consultants": {}, "closed": False}
+                "config_file": config_file, "consultants": {}, "questions": [], "closed": False}
         with self.gate:
             if self.disposed:
                 self._delete_quietly(config_file)
                 return None
             self.seats[token] = seat
         return McpServer(SERVER_NAME, command, args, config_file,
-                         on_dispose=lambda: self.withdraw(token))
+                         on_dispose=lambda: self.withdraw(token), on_stopped=lambda: self._stop_all(seat, "原对话被停止"))
 
     def bridge_command(self, token):
         """What the tool launches as its MCP server for this seat: this Python interpreter and
@@ -217,6 +277,7 @@ class Peers:
             seat["closed"] = True
             chats = [one["chat"] for one in seat["consultants"].values() if one.get("chat")]
             seat["consultants"] = {}
+        self._stop_all(seat, "原对话已结束")
         for chat in chats:
             try:
                 chat.dispose()
@@ -251,7 +312,7 @@ class Peers:
             self._delete_quietly(self.path)
 
     def available_tools(self):
-        return [tool for tool in self.chat_tools if self.find_tool(tool)]
+        return [tool for tool in self.chat_tools if self.policy.allows(tool, True)]
 
     def available_peers(self, caller_tool):
         return [tool for tool in self.available_tools() if tool != caller_tool]
@@ -262,7 +323,7 @@ class Peers:
         return self.available_tools() if listed is None else listed
 
     def can_delegate(self, seat):
-        return self.delegations is not None and bool(seat.get("terminal")) and not seat.get("child") and bool(self.available_tools())
+        return self.delegations is not None and bool(seat.get("terminal")) and not seat.get("child") and bool(self.crew_of(seat))
 
     def tool_lines(self, tools):
         """One line per tool for the lists the AI reads: its name, what it is good at, and how much is left."""
@@ -287,6 +348,7 @@ class Peers:
         lines = self.tool_lines(peers)
         description = ("向同一项目中的另一位 AI 只读请教或请求交叉审查（例如架构权衡、疑难排查、方案复核或代码审查）。"
                        "对方默认只读，只给意见、不修改文件；同一段对话内再次请教同一 AI 会延续上下文，传入 fresh=true 可开启新上下文。\n"
+                       "对方需要较长时间时，会先返回“仍在工作”和 ask_id，对方不会被打断，再用 ask_result 取回完整回答。\n"
                        "当前可请教的 AI：\n" + "\n".join(lines) +
                        "\n标记“紧张”的 AI 额度已用 80% 以上，尽量减少调用或保持问题简短。")
         return [{"name": TOOL_NAME, "description": description,
@@ -299,7 +361,16 @@ class Peers:
                                "description": "为 true 时不延续本次对话里与该 AI 之前的请教记录，另起一段新的只读上下文（默认 false）"}},
                      "required": ["tool", "question"], "additionalProperties": False},
                  "annotations": {"title": "请教另一位 AI（只读）", "readOnlyHint": True,
-                                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}}] + tasks
+                                 "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}},
+                {"name": RESULT_NAME,
+                 "description": "取回 ask_ai 返回“仍在工作”的请教的完整回答。会等到对方答完再返回；仍未答完时会说明进展，再调用一次即可，对方一直不会被打断。回答较长时按返回的 offset 继续取后文。",
+                 "inputSchema": {"type": "object", "properties": {
+                     "ask_id": {"type": "string", "description": "ask_ai 返回的 ask_id"},
+                     "offset": {"type": "integer", "minimum": 0, "description": "选填：从第几个字开始取，按上次返回的提示填写"},
+                     "stop": {"type": "boolean", "description": "选填：为 true 时停止这次请教，返回已写出的部分。只在不再需要回答时使用"}},
+                     "required": ["ask_id"], "additionalProperties": False},
+                 "annotations": {"title": "取回请教的回答", "readOnlyHint": True, "destructiveHint": False,
+                                 "idempotentHint": True, "openWorldHint": False}}] + tasks
 
     def task_tool_definitions(self, tools):
         """The task tools (the same words as agent-windows/Peers.cs): their descriptions are the rules the AI works by."""
@@ -364,7 +435,7 @@ class Peers:
             name = {"five_hour": "5 小时窗口", "seven_day": "本周"}.get(one["name"], one["name"])
             said.append(name + "已用 " + str(round(one["used"])) + "%" +
                         ("（" + _when(one["resets"]) + " 重置）" if one.get("resets", 0) > 0 else ""))
-        exhausted = any(round(one["used"]) >= 100 for one in windows)
+        exhausted = tool_policy.exhausted(tool_policy.usage(windows))
         tag = "，已用尽（不可派工）" if exhausted else ("，紧张" if any(round(one["used"]) >= 80 for one in windows) else "")
         return "额度：" + "，".join(said) + tag
 
@@ -379,68 +450,91 @@ class Peers:
             return self._fail("不支持请教工具：" + peer_tool)
         if peer_tool == seat["caller_tool"]:
             return self._fail("不能请教自己，请选择另一位 AI")
-        launcher = self.find_tool(peer_tool)
-        if not launcher:
-            return self._fail("电脑上没有安装 " + peers_label(peer_tool, self.labels))
+        try:
+            launcher = self.policy.require(peer_tool, True)
+        except ValueError as refused:
+            return self._fail(str(refused))
         if self.open_read_only is None:
             return self._fail("当前环境不支持只读请教")
 
         with self.gate:
             if seat["closed"] or self.disposed:
                 return self._fail("原对话已结束")
-            consultant = seat["consultants"].setdefault(
-                peer_tool, {"chat": None, "turns": 0, "lock": threading.Lock()})
+            consultant = seat["consultants"].setdefault(peer_tool, {"chat": None, "turns": 0, "line": []})
+            asked = Question(peer_tool, peers_label(peer_tool, self.labels), question, fresh)
+            consultant["line"].append(asked)
+            over = [one for one in seat["questions"] if one.ended.is_set()]
+            for old in over[:max(0, len(over) - KEPT_ANSWERS + 1)]:
+                seat["questions"].remove(old)
+            seat["questions"].append(asked)
+        threading.Thread(target=self._run, args=(seat, consultant, asked, launcher), daemon=True, name="consultation").start()
+        return self._answered(asked, 0)
 
-        with consultant["lock"]:
+    def ask_result(self, seat, args):
+        """The answer to an earlier question, waited for as long as one call may."""
+        wanted = _text(args, "ask_id").strip().lower()
+        with self.gate:
+            asked = next((one for one in seat["questions"] if one.id == wanted), None)
+        if asked is None:
+            return self._fail("没有找到这个 ask_id，请核对 ask_ai 返回的编号；较早的回答不再保留")
+        offset = _at(args, "offset") or 0
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return self._fail("offset 必须是非负整数")
+        if _at(args, "stop") is True and not asked.ended.is_set():
+            asked.stop_why = "提问方不再需要回答"
+        return self._answered(asked, offset)
+
+    def _answered(self, asked, offset):
+        if not asked.ended.wait(self.timeout_seconds):
+            return {"ok": True, "text": asked.still_working()}
+        text = asked.page(offset)
+        return {"ok": True, "text": text} if asked.ok else self._fail(text)
+
+    def _stop_all(self, seat, why):
+        with self.gate:
+            questions = [one for one in seat["questions"] if not one.ended.is_set()]
+        for one in questions:
+            one.stop_why = why
+
+    def _run(self, seat, consultant, asked, launcher):
+        """Works on one question from its place in the line to its end."""
+        try:
+            while consultant["line"][0] is not asked and not asked.stop_why:
+                time.sleep(0.05)
+            if not asked.stop_why:
+                self._consult(seat, consultant, asked, launcher)
+        except Exception as ex:
+            asked.fail(asked.label + " 未能完成回答：" + str(ex))
+        finally:
             with self.gate:
-                if seat["closed"] or self.disposed:
-                    return self._fail("请教已取消")
-                if fresh and consultant.get("chat"):
-                    self._reset(consultant["chat"])
-                    consultant["chat"], consultant["turns"] = None, 0
-                if consultant.get("chat") is None or consultant["chat"].closed:
-                    consultant["turns"] = 0
-                    try:
-                        consultant["chat"] = self.open_read_only(peer_tool, launcher, seat["folder"])
-                    except Exception as ex:
-                        return self._fail("未能启动 " + peers_label(peer_tool, self.labels) + "：" + str(ex))
-                    consultant["chat"].auto_ask = True      # reads allowed, everything else denied
-                chat = consultant["chat"]
-                turns = consultant["turns"]
+                consultant["line"].remove(asked)
+            asked.fail("请教已取消" + ("：" + asked.stop_why if asked.stop_why else ""))
 
-            prompt = ("【只读请教】同一项目里的另一位 AI（" + peers_label(seat["caller_tool"], self.labels) +
-                      "）向你请教以下问题。请只读查看所需文件并直接给出简明、具体、可操作的意见；不要修改任何文件，"
-                      "不要执行会改动状态的命令，也不要等待额外确认。\n\n" + question if turns == 0 else "【继续请教】\n" + question)
+    def _consult(self, seat, consultant, asked, launcher):
+        label = asked.label
+        if asked.fresh or consultant["chat"] is None or consultant["chat"].closed:
+            self._drop(consultant)
+            try:
+                chat = self.open_read_only(asked.tool, launcher, seat["folder"])
+            except Exception as ex:
+                return asked.fail("未能启动 " + label + "：" + str(ex))
+            chat.auto_ask = True      # reads allowed, everything else denied
             with self.gate:
-                consultant["turns"] = turns + 1
+                consultant["chat"], gone = chat, seat["closed"] or self.disposed
+            if gone:                  # closed while this one was being opened: nobody else will end it
+                return self._drop(consultant)
+        chat = consultant["chat"]
+        prompt = "【继续请教】\n" + asked.text if consultant["turns"] else (
+            "【只读请教】同一项目里的另一位 AI（" + peers_label(seat["caller_tool"], self.labels) +
+            "）向你请教以下问题。请只读查看所需文件并直接给出简明、具体、可操作的意见；不要修改任何文件，"
+            "不要执行会改动状态的命令，也不要等待额外确认。\n时间安排：对方每次等待约 %d 秒，简单的问题请在这之内答完。"
+            "需要深入查看时可以继续，不会被打断：先写一两句初步判断，再接着查，最后一条消息给出完整回答。\n\n" % self.timeout_seconds + asked.text)
+        consultant["turns"] += 1
 
-            answer = self._wait_turn(chat, prompt, seat)
-            if answer is None:
-                with self.gate:
-                    consultant["chat"], consultant["turns"] = None, 0
-                return self._fail(peers_label(peer_tool, self.labels) + " 回答超时（超过 " + str(self.timeout_seconds) + " 秒）")
-            how, text = answer
-            if how != "done":
-                err = "被停止" if how == "stopped" else (text.strip()[:200] if text and text.strip() else "执行出错")
-                if chat.closed:
-                    with self.gate:
-                        consultant["chat"], consultant["turns"] = None, 0
-                return self._fail(peers_label(peer_tool, self.labels) + " 未能完成回答：" + err)
-            text = (text or "").strip()
-            if not text:
-                return self._fail(peers_label(peer_tool, self.labels) + " 没有给出文字回答")
-            if len(text) > MAX_ANSWER_CHARS:
-                text = text[:MAX_ANSWER_CHARS] + "\n…（回答过长，后文已省略）"
-            return {"ok": True, "text": text}
-
-    def _wait_turn(self, chat, prompt, seat):
-        """Says the prompt and waits for the turn to end (or the seat to close, the chat to
-        end, or the ask to time out). Returns (how, said) or None on a timeout."""
-        done = threading.Event()
-        answer = {}
+        done, answer = threading.Event(), {}
 
         def on_turned(how, said):
-            answer["how"], answer["said"] = how, said or ""
+            answer["how"], answer["said"] = how, (said or "").strip()
             done.set()
 
         chat.turned = on_turned
@@ -448,29 +542,43 @@ class Peers:
             try:
                 chat.say(prompt)
             except Exception as ex:
-                self._reset(chat)
-                return ("failed", str(ex))
-            deadline = time.time() + self.timeout_seconds
+                self._drop(consultant)
+                return asked.fail(label + " 没有收下问题：" + str(ex))
+            events, alive = -1, time.monotonic()
             while not done.wait(0.2):
-                if seat["closed"] or self.disposed:
+                asked.partial = (getattr(chat, "turn_words", "") or "").strip() or asked.partial
+                seen = len(getattr(chat, "pending", ()))
+                if seen != events:
+                    events, alive = seen, time.monotonic()
+                if asked.stop_why:
+                    # The end of the stopped turn is waited for here, or the next question would take it for its own.
                     try:
                         chat.stop_turn()
                     except Exception:
                         pass
-                    return ("failed", "请教已取消")
-                if chat.closed:
-                    self._reset(chat)
-                    return ("failed", "已提前退出")
-                if time.time() >= deadline:
-                    try:
-                        chat.stop_turn()
-                    except Exception:
-                        pass
-                    self._reset(chat)
+                    if chat.closed or not done.wait(STOP_PATIENCE):
+                        self._drop(consultant)
                     return None
+                if chat.closed and not done.wait(1):
+                    self._drop(consultant)
+                    return asked.fail(label + " 未能完成回答：已提前退出")
+                if time.monotonic() - alive >= self.quiet_seconds:
+                    self._drop(consultant)
+                    return asked.fail(label + " 连续 %d 分钟没有任何动静，已停止" % max(1, self.quiet_seconds // 60))
         finally:
             chat.turned = None
-        return answer.get("how", ""), answer.get("said", "")
+        how, said = answer["how"], answer["said"]
+        if how == "done":
+            return asked.end(True, said) if said else asked.fail(label + " 没有给出文字回答")
+        if chat.closed:
+            self._drop(consultant)
+        return asked.fail(label + " 未能完成回答：" + ("被停止" if how == "stopped" else said[-200:] or "执行出错"))
+
+    def _drop(self, consultant):
+        with self.gate:
+            chat, consultant["chat"], consultant["turns"] = consultant["chat"], None, 0
+        if chat is not None:
+            self._reset(chat)
 
     @staticmethod
     def _reset(chat):
@@ -496,6 +604,8 @@ class Peers:
             return {"ok": True, "tools": self.tool_definitions(seat)}
         if op == "call":
             return self.ask(seat, _text(req, "tool"), _text(req, "question"), _at(req, "fresh") is True)
+        if op == "result":
+            return self.ask_result(seat, _at(req, "args"))
         if op == "task":
             return self.task_call(seat, _text(req, "name"), _at(req, "args"))
         return self._fail("不支持的请求")
@@ -568,7 +678,7 @@ def bridge(sock_path, token, input=None, output=None, call_handler=None):
     def dispatch_call(request_id, payload):
         back = pipe_call(payload, (DEFAULT_TIMEOUT_SECONDS + 30) * 1000)
         ok = bool(back and _at(back, "ok") is True)
-        text = _text(back, "text") if ok else (_text(back, "error") or ("请教失败" if payload["op"] == "call" else "子任务操作失败")) if back else "电脑端协作服务暂时不可用或调用已取消"
+        text = _text(back, "text") if ok else (_text(back, "error") or ("请教失败" if payload["op"] in ("call", "result") else "子任务操作失败")) if back else "电脑端协作服务暂时不可用或调用已取消"
         reply(request_id, tool_result(text, not ok))
 
     for raw in stream_in:
@@ -608,7 +718,7 @@ def bridge(sock_path, token, input=None, output=None, call_handler=None):
                        "tool": _text(arguments, "tool"),
                        "question": _text(arguments, "question"),
                        "fresh": _at(arguments, "fresh") is True} if name == TOOL_NAME else \
-                {"op": "task", "token": token, "name": name, "args": arguments if isinstance(arguments, dict) else {}}
+                {"op": "result" if name == RESULT_NAME else "task", "token": token, "name": name, "args": arguments if isinstance(arguments, dict) else {}}
             threading.Thread(target=dispatch_call, args=(request_id, payload), daemon=True).start()
         else:
             fail(request_id, -32601, "Method not found")

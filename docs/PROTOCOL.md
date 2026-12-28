@@ -196,7 +196,7 @@ and `why` (see "The ways into a conversation, and stopping one"): by which way e
 computer's words for what cannot be done. `activity` is `active` for a conversation in a
 command-line window of its own or one with `reach`, `locked` for another that a program holds, `history` otherwise.
 
-Agents may advertise `info.features`: `codex-fork`, `codex-takeover`, `terminal-exit`, `files`, `file-upload`, `attachments`, `file-attachments`, `update`, `peek`, `organize`, `settings`, `work`, `chains`, `brief`, `schedule-days`, `chat`, `chat-agy`, `chat-params`, `teams`, `teams-v2`, `teams-models`, `teams-grouped`, `teams-roster`, `teams-effort`, `teams-flex-rounds`, `teams-panel`, `teams-promote`, `chat-model`, `handover`, `reopen`, `<tool>-team` (one per tool that can join a collaboration task on this computer, such as `opencode-team`, `qoder-team`, `cline-team`, `pi-team`), and `<tool>-desktop-open` for desktop hand-off. Agents with `chat-params` also report `info.max_mode` (`full`, `edit`, or `read`) and each terminal's effective `model`, `effort`, and `mode`.
+Agents may advertise `info.features`: `codex-fork`, `codex-takeover`, `terminal-exit`, `files`, `file-upload`, `file-manage`, `attachments`, `file-attachments`, `update`, `peek`, `organize`, `settings`, `work`, `chains`, `brief`, `schedule-days`, `chat`, `chat-agy`, `chat-params`, `teams`, `teams-v2`, `teams-models`, `teams-grouped`, `teams-roster`, `teams-effort`, `teams-flex-rounds`, `teams-panel`, `teams-promote`, `chat-model`, `chat-empty`, `handover`, `reopen`, `<tool>-team` (one per tool that can join a collaboration task on this computer, such as `opencode-team`, `qoder-team`, `cline-team`, `pi-team`), and `<tool>-desktop-open` for desktop hand-off. Agents with `chat-params` also report `info.max_mode` (`full`, `edit`, or `read`) and each terminal's effective `model`, `effort`, and `mode`.
 (the work capabilities are described in "The owner's work", below; `organize` is described in "Conversation organization"). These are forwarded
 under `device.features`. Sessions may include `can_takeover`, `ownership_known`, and `takeover_reason`.
 Every session and every terminal carries `team`: the id of the collaboration task it is or was a member of, `""` for
@@ -218,7 +218,7 @@ Each terminal also says what it is doing:
 
 PTY status adjudication (`StatusAdjudicator`) follows authority precedence **Structured Chat > CLI Hook > OSC 7501 > OSC 0/2 Window Title > 4s output silence**, with a 2-minute hook silence fallback to OSC 7501 (immediate `confirm` override for `agy`), settled-turn anti-reopen protection (earlier OSC `working` cannot reopen a hook-settled `idle`), and 30-minute staleness decay (`stale: true`, surfacing as `idle` without claiming `done: true`). Structured chats may also report optional `outcome` (`"done"`, `"stopped"`, `"failed"`) and, while busy, `working_mode` in terminal listings and `state` events.
 
-`monitoring` means the main turn ended while background commands are still running. `compacting` begins on Codex `item/started` for `contextCompaction`, possibly before the user message appears. Display elapsed time from the state event's `at` until `item/completed` restores ordinary busy status or the turn ends, including interruption. Codex provides no percentage in this item.
+`monitoring` means the main turn ended while background commands are still running. `compacting` begins on Codex `item/started` for `contextCompaction` or on Windows Claude Code `system/status` with `status: "compacting"`, possibly before the user message appears. Display elapsed time from the state event's `at`. Codex `item/completed`, Claude `compact_boundary`, cleared status or `requesting` restores ordinary busy status. A turn ending or being interrupted clears the mode. Time awaiting a message echo is measured separately from submission. Neither the busy state nor the compression event acknowledges a message.
 
 `asks` is given for a terminal whose phase is `confirm`: up to 14 lines from the bottom of its screen, the question
 it waits on, so that a viewer can show it where it offers to answer (`input` with `\r` for yes, `\x1b` for no).
@@ -334,6 +334,30 @@ to the project folder, with `/`.
 
 A refusal is `400 {"error": "..."}`. The computer answers only for paths inside the project folder and refuses a
 path whose real location, after links and junctions, is outside it. The relay keeps nothing of an answer.
+
+Windows agents with `file-manage` include a `manage` boolean in `file_list` replies. When false or absent the
+client omits file management commands. A separate `upload: false` disables project uploads even with
+`file-upload`. Windows checks permission on each chunk and before publication. Changing to read-only
+discards the pending file on its next request. Validated chat attachments keep their existing separate rules.
+The relay requires both `files`
+and `file-manage`, a connected, enabled computer and a listed workspace. The agent rechecks the workspace
+and refuses changes under `RemoteMaxMode=read`. These actions use the same authenticated `POST /api/files`
+and request ID as `file_list`. They return `{"path": "<resulting relative path>"}` (original path for removal).
+
+- `file_mkdir` creates exactly one new directory at `path`. Its parent must exist.
+- `file_copy` and `file_move` take `path` and `to`, both nonempty, slash-separated paths within the same
+  workspace, including the final name. `file_move` also handles rename. Copies are staged alongside the target
+  and published only on completion, with a 20-second budget checked between chunks and entries.
+- `file_recycle` requires `confirmed: true` after user confirmation and asks Windows to recycle `path`.
+  Locations without Recycle Bin support may remove the item permanently.
+
+Existing names are never replaced. Absolute paths, empty components, traversal, alternate streams,
+reserved names, reparse points on the path or in a copy, and placing a folder inside itself are refused.
+The client submits one operation per selected item and reports partial results. The Windows shell's local
+`project-files:` message supports `copy` for up to 3000 validated project-relative `paths` in `dir`,
+`reveal` for one item and `open` for one directory. Only `open` accepts `[""]` for the project root.
+The host resolves the workspace locally and refuses missing paths, junctions or a file passed to `open`.
+Only the desktop console connected to its own loopback relay can invoke it. No remote clipboard API is exposed.
 
 Uploads use the same authenticated endpoint and require both `files` and `file-upload` capabilities (the
 Windows program and the Linux Python agent). Every request has a fresh operation `id`, the fixed workspace `dir`, destination `path` including the
@@ -654,7 +678,17 @@ Inside the app the page calls `RemoteCliNative.moved(address, ticket, key)` inst
 computer under that address once the line is kept. While a line is being changed from the phone, it is not changed
 at the computer.
 
+#### 工具状态和使用方式
+
+支持 `tool-policy` 的电脑在 `info.tool_policy`、`settings_read` 和 `settings_change` 的结果中返回按工具名索引的对象。例如 `{"opencode":{"mode":"manual","state":"signed_out"}}`。中转只保留已知工具和合法的 `mode`、`state` 组合，向界面提供 `device.tool_policy`。未上报时沿用 `tools` 和 `features`。`tools` 排除停用及缺失的工具，已安装且启用的工具按电脑端支持的对话类型上报相应特性。Linux 的 `chat` 仍指 Claude Code 和 Codex，其他已装工具按能力提供终端和 `<tool>-team`。
+
+`/api/computer` 的 `settings_change` 接受 `name=tool_<工具名>` 和字符串 `value`，取值为 `auto`、`manual` 或 `off`。`missing` 表示找不到启动文件或 npm 垫片目标，`signed_out` 表示工具在失败的对话中明确要求登录，成功一轮后清除，最长保留五分钟。其余为 `ready`。额度查询失败不改变登录状态。只有 `auto` 且 `ready` 可供后台调用。用户可直接重试 `signed_out`，也可明确指定 `manual` 成员。旧中转拒绝更改或返回结果缺少新值时，界面保留原选择并提示更新。
+
 ### The owner's work
+
+#### 按需读取模型
+
+`/api/work` 的 `team_models` 不带 `tool` 时只读自动可用工具。用户选中仅手动或未登录的工具时，界面带上 `tool`。中转校验该工具在设备支持的协作工具中，将 `tool` 和 `refresh` 转发给 `work_team_models`。`refresh=true` 强制重读指定范围。结果仍是 `models` 映射，界面合并各次读取的目录，也接受旧电脑端返回的完整映射。Linux 当前不声明 `teams-models`。
 
 The Android collaboration overview links stored items to `/?tab=together&do=team&item=<id>`,
 `/?tab=together&do=chain&item=<id>` or `do=schedule&item=<id>`. The page waits for that list to load before opening its existing
@@ -689,13 +723,22 @@ on as the operation `work_<action>` and keeps nothing.
 | `brief` | `from` (a conversation the computer lists), optional `note` (at most 1,000 characters); needs `brief` | `{"text": "...", "tool", "dir", "title"}`: what `handoff` would say, said to nobody |
 | `teams` | none; needs `teams` | `{"teams": [...]}`: multi-AI collaboration tasks kept on this computer |
 | `team_start` | `item`: `id` (16 to 32 hex digits; repeated id returns the existing task), `mode` (`review`, `panel`, `lead` or `compare`), `dir` (a workspace name), `goal` (1 to 4,000 characters), optional `discuss` (boolean: `review` runs a read-only planning round before writing, the leader of a `lead` task is told to ask for proposals first), optional `rules` (at most 1,000 characters of custom delegation preference), `tools` (2 chat-capable tools for `review`: `[writer, reviewer]`; `[editor, ...reviewers]` with 2 or 3 distinct reviewers for `panel` (requires `teams-panel`); 2 to 4 distinct chat-capable tools for legacy `lead`: `[leader, ...members]`; 2 to 3 distinct chat-capable tools for `compare`), optional `roster` (for `lead` with `teams-roster`: `[{role, tool, model, effort?}]`, first entry `leader`, optional `member-1`..`member-3`; `auto_roster: true` supplies only `leader`), `rounds` (`review`, `panel`: 1 to 10, default 3; a `lead` task has none, whatever is sent: `team.rounds` is 0), optional `models` (`{tool: model}` for tools of `tools`; a non-empty model needs `teams-models`), optional `efforts` (`{tool: effort}` or `roster[*].effort`; a non-empty effort needs `teams-effort`), optional `from_terminal` (32 hex digits: promote an idle live structured chat in `dir` in-place as `leader`/`writer` for `lead`/`review`/`panel` without `discuss`; needs `teams-promote`), optional `context` (at most 6,000 characters of agreed pre-collaboration background synced to members; needs `teams-promote`) | `{"team": {...}}` |
-| `team_models` | optional `refresh` (boolean: bypass the computer's cached model list and re-query installed tools); needs `teams-models` | `{"models": {"codex": [{"id", "label", "efforts"?, "default_effort"?, "is_default"?}], "claude": [...], "agy": [...]}}`: for each chat tool installed on the computer, the models and reasoning effort tiers it lists itself (empty lists where it lists none: only its default is offered). For Codex, `model/list` is reconciled with `config/read` (and `<base_url>/models` for custom API providers without `model_catalog_json` / `model_catalog_url`), and the cache invalidates automatically when local tool config or catalog files change |
+| `team_models` | optional `tool` and `refresh` (boolean: bypass the cache for the requested tools); needs `teams-models` | `{"models": {"codex": [{"id", "label", "efforts"?, "default_effort"?, "is_default"?}], "claude": [...], "agy": [...]}}`: for each requested chat tool, the models and reasoning effort tiers it lists itself (empty lists where it lists none: only its default is offered). For Codex, `model/list` is reconciled with `config/read` (and `<base_url>/models` for custom API providers without `model_catalog_json` / `model_catalog_url`), and the cache invalidates automatically when local tool config or catalog files change |
 | `team_say` | `team`: its `id`, `text` (up to 4,000 characters, may be empty when attachments are present), optional `target` (role or tool name, or in a `lead` task a `task_id`; max 32 chars), optional `attachments` (1–4 reserved attachment paths as specified under Uploads). Requires `teams-v2`. | `{"team": {...}}`: interjects while `running`, resumes with guidance while `paused`, refines candidates while `choose`, or goes on after `done`/`stopped` (a further round for `review`, a turn of the leader for `lead`) |
 | `team_pick` | `team`: its `id`, `tool`: winning tool name (from `CHAT_TOOLS`) or `""` to discard all; needs `teams-v2` | `{"team": {...}}`: checks and applies the chosen `compare` worktree patch to the main project folder (or discards all) and removes all temporary worktrees |
 | `team_swap` | `team`: its `id`, optional `role` (role or tool name, or in a `lead` task a `task_id`; max 32 chars), `tool`: replacement chat-capable tool, optional `note` (max 1,000 chars), optional `model` (that role/tool's model from now on; needs `teams-models`), optional `effort` (that role/tool's reasoning effort tier, `""` to reset to tool default; non-empty needs `teams-effort`); needs `teams-v2` | `{"team": {...}}`: swaps a role's AI, model or reasoning effort, or reassigns an execution member's task to another installed AI mid-run or while paused |
 | `team_stop` | `team`: its `id` | `{}` |
 | `team_resume` | `team`: its `id` (must be `paused`) | `{}` |
 | `team_remove` | `team`: its `id` (must not be `running`) | `{}`: every terminal the task began (its leader's, members', and those it replaced) is closed; their conversations stay in the tools' history, listed by themselves |
+
+For a saved project chat, the client waits for confirmation before sending terminal `start` with `form: "chat"`,
+the existing `session`, `tool` and `dir`, and no `text`. It uses the returned terminal ID as `item.from_terminal`
+in `team_start`. An open chat skips `start`. The Windows agent checks remote control, write access, the configured
+project path and the actual chat folder. The UI path requires an idle chat. The first tool must match the chat.
+If `context` is omitted, the agent extracts up to 6,000 characters of available requests, recent reply and tool activity.
+When logs are unavailable it can use the last accepted request, attachment paths and reply held by the live chat.
+This is background for verification, not confirmation of earlier answers. Draft text is only included if explicitly
+selected as the goal. Unsent attachments are not included.
 
 Claude Code receives `team_say` screenshots as native image blocks. ACP members receive image blocks when the initialize
 result advertises `agentCapabilities.promptCapabilities.image`. Codex app-server and ACP members without that capability
@@ -889,11 +932,65 @@ lead task in rounds of `ASSIGN` lines (3, as none are sent); the viewer then sho
 
 ## Chats
 
+With `chat-empty`, the computer reports a boolean `empty` on each live chat. A fresh chat is empty until
+the driver accepts a message (including a queued message or an attachment). Resumed chats report false.
+A tool may allocate an ID or create a file before the first turn. Neither is evidence of a message.
+The relay exposes the flag only for capable agents. An absent flag means unknown. A viewer waiting for
+the first report refreshes the terminal list before choosing how to switch.
+
+With `chat-empty` and `reopen`, switch an empty chat immediately using
+`{id, action:"start", form:"chat", reopen:<terminal id>, replace_empty:true, dir, tool, model, effort?, mode?}`.
+`model` may be empty for the tool default. Both relay and computer check that the source is a running
+standalone project chat in the same directory, empty, starting or idle, outside a team or delegated task.
+The target must support structured chat. Extra options including `session`, `from`, `text`, `restart`,
+`worktree` and `branch` are invalid. The computer rechecks emptiness when executing the request. It uses
+the same terminal slot, workspace, branch and effective permissions (unless an allowed mode was requested).
+The old terminal keeps its slot while a worker starts the driver and waits up to 15 seconds for its
+handshake. Other operations and reports continue. A second switch on the same source is rejected.
+Delivery of the same operation ID joins the existing operation or returns its retained receipt.
+Before publishing the new terminal the computer rechecks source identity, project, permissions,
+team/task membership, state and emptiness under the operation lock. A message accepted by the old
+chat cancels replacement. The losing driver is shut down outside the lock.
+On failure the old chat remains available. Success returns the new `terminal` and `result.replaced_empty:true`.
+After success the new terminal also reports `replaces:<old terminal id>`. Windows keeps this relationship,
+the operation ID, draft state, mode and workspace over a managed restart. A draft starts a fresh driver
+instead of resuming an unpersisted session. A pending switch at shutdown leaves the source in the restart list.
+When a replacement times out, the relay removes the provisional terminal, marks the error with
+`result.unconfirmed:true` and keeps the request ID for reconciliation. A late success receipt or a
+matching terminal report can still complete it. A late success restores the provisional record only
+for the same computer instance and a running target in the same terminal list. If the list is absent,
+success remains unconfirmed until a `replaces` report. A definite failure clears `unconfirmed`.
+Viewers follow the confirmed `replaces` relationship
+even when their own wait ended earlier.
+There is no handover prompt or entry in `handovers.json`. Viewers carry the draft and uploaded attachment
+references to the new terminal. Linux supports this for Claude Code and Codex, with manual model and effort
+entry when there is no model catalog.
+
+An older relay may strip the capability and terminal flag. Viewers can still read `empty` on the driver's
+idle `state` event. With a complete event stream and no evidence of a turn, viewers ask for confirmation
+if the computer predates the flag. A truncated or malformed event stream cannot establish emptiness.
+They open a new chat first. Computers predating `chat-empty` never emit a readiness event, so a
+confirmed legacy switch accepts a running, idle target. If the overview advertises `chat-empty` or
+the original driver's events verified emptiness, viewers require idle plus a driver handshake.
+The driver emits `{t:"ready"}` after successful initialization of a fresh chat. For Codex an idle
+thread with an ID returned by `thread/start` also suffices. An early idle from Claude or Pi does not.
+If readiness cannot be confirmed, the old chat stays open. If the driver identified the original as
+empty, the viewer sends `close` with `if_empty:true`.
+The relay and computer reject a guarded close if the chat has received a turn, is no longer idle, or belongs to a
+team or delegated task. The fallback requires a spare slot. A legacy cross-tool start cannot transfer an isolated worktree.
+Viewers ask before using the main project folder and leave the existing branch and files intact.
+The agents exclude replaced session IDs from later scans using a private `replaced` list in
+`conversation-marks.json` (up to 300 entries). Recent IDs also travel in `info.superseded` for other relays.
+The tools' own history files are left untouched.
+
+For a normal `from` handover, an omitted or empty `mode` inherits the live source's effective mode,
+subject to the current computer permission limit.
+
 With the `chat-model` and `reopen` capabilities, a viewer may also send `start` with `reopen`, the original
 `dir` and `tool`, `form: "chat"`, `model` (empty for the tool default), optional `effort` and optional `mode`.
 This reopens an idle standalone chat in its original workspace and continues its saved session. The permission
 mode carries over unless the viewer specifies another mode within the computer's permission limit. If the chat
-has never received a message and has no saved session, the computer opens a fresh chat with the requested
+has never received a message, the computer opens a fresh chat with the requested
 parameters. Its acknowledgment includes `result.replaced_empty: true` so the viewer can follow the returned
 terminal ID even when the tool assigns a new session ID. Passing `restart: true` with `reopen` (keeping the same `form` on any idle standalone session tool,
 even before a brand-new chat has received a saved session ID) cold-restarts the underlying CLI process in place, retires
@@ -904,8 +1001,10 @@ rules, environment variables, credentials), preserves `model`, `effort`, `mode` 
 With the `handover` capability, a viewer may switch a standalone project conversation to another chat AI in place by
 sending `start` with `form: "chat"`, the target `tool`, the same `dir`, `from_tool`, `from` (source session id),
 required `text` (the owner's next message), and optional `model`/`effort`/`mode` (without `session`, `reopen`,
-`history`, `fork`, `takeover`, or `worktree`). The relay checks the source in its listed sessions (same tool and
-project, not a collaboration member) and, if a phone terminal is running it, refuses while `busy` or `confirm` and
+`history`, `fork`, `takeover`, or `worktree`). The relay and computer accept a listed source or a live chat
+with `empty:false` matching the source tool, session ID and project. Until the first scan lists the conversation,
+the computer uses recent user and assistant messages held by the driver for the summary and displayed history.
+Both reject team members. If a phone terminal is running the source, the relay refuses while `busy` or `confirm` and
 counts that terminal's slot as freed for `MAX_TERMINALS`. The computer looks up `<data>/handovers.json`: if `tool`
 already participated earlier in the same handover thread and its most recent session still exists in the workspace,
 is not running in another terminal, and is not held externally, the computer resumes that prior session instead of
@@ -915,11 +1014,27 @@ handover timeline in chronological order separated by `{role: "switch", tool, te
 row for the new tool (`more: true` if the earliest visit was truncated), and sends a delta summary covering only
 the intermediate turns since `tool` paused (`ResumeBrief` / `resume_handover`) when resuming an earlier participant—or
 `Brief(source)` when joining fresh—followed by `"\n\n【现在的要求】\n" + text` (clients display only the owner's text after
-`【现在的要求】`). `<data>/handovers.json` stores `{threads: [{title, turns: [{tool, session}, ...]}]}` (up to 500
+`【现在的要求】`). `<data>/handovers.json` stores `{threads: [{title, turns: [{tool, session, model?}, ...]}]}` (up to 500
 threads and 50 turns per thread, automatically migrating v1 `links` entries on load). Reading or recalling a thread
 with repeated sessions splits transcripts at `【对话交接】...【现在的要求】\n` markers (`SplitVisits`) to preserve
-chronological order across all switches; session listings hide superseded turns (`GoneOn`, any turn before the active
-tail) and title the active session with the first turn's title.
+chronological order across all switches and includes optional `model` markers on `{role: "switch", tool, model?, text}` rows.
+Session listings hide superseded turns (`GoneOn`, any turn before the active tail, plus any active pending `HandedFrom`
+source before the new tool emits its session ID) and title the active session with the first turn's title.
+
+To keep one logical conversation represented as a single list item across model switches (`reopen`) and cross-AI switches
+(`handover`) in both the relay and all viewers:
+- Agents attach optional `thread_id` (canonical lowercase root `<tool>:<session>` of a handover chain) and `chain`
+  (ordered `[{tool, model?}]` transitions, up to 16 entries) to both `terminals[]` and `sessions[]`, and report
+  `info.superseded` (up to 400 lowercase `<tool>:<session>` keys of superseded/handing-over source turns).
+- When `start` with `reopen` is acknowledged without error, the relay immediately removes the superseded `reopen`
+  terminal from `threads` (whether empty or saved), and `_single()` deduplicates closed terminals by both
+  `(tool, session)` (case-insensitive) and `thread_id`. On `agent()` reports, the relay also prunes closed terminals
+  matching `info.superseded` so historical split entries self-heal cleanly.
+- On workspace scans, the Windows agent non-destructively recovers legacy unlinked split conversations whose transcript
+  opening user message contains `【对话交接】...原对话 ID：<id>`, merging them oldest-to-newest into `handovers.json`
+  without modifying or deleting any transcript files. Viewers (`web/app.js`, `web-app/src/runtime/threads.ts`) key and
+  deduplicate rows by canonical `thread_id` (falling back to `<tool>:<session>`), retaining the active/latest segment's
+  status and displaying compact AI/model transition markers.
 
 Client delivery presentation distinguishes queueing/retry, acceptance, rejection, and unknown outcome.
 An HTTP 5xx or a lost response may retry the existing operation ID and unchanged payload; it is not a
@@ -927,9 +1042,21 @@ definitive rejection. A successful terminal-operation acknowledgment may only me
 operation, not that the computer or tool received it. The UI labels this as submitted, awaiting the
 conversation. The echoed user item reconciles by `op` (and `ops` when multiple queued operations were merged into one turn). When the
 retry deadline expires after an attempted send, the outcome is unknown. The UI must not invite an
-unqualified new send. Page recreation retains that uncertainty and never automatically replays stored
-messages. Acknowledgments clear only the matching draft, preserving edits made while delivery was pending.
+unqualified new send. Page recreation retains that uncertainty and never automatically replays attempted
+operations. Acknowledgments clear only the matching draft, preserving edits made while delivery was pending.
 These presentation rules do not change the wire format or the existing operation deduplication contract.
+
+The console sends `say` immediately for running Codex, Claude Code and Pi chats. Explicit next-turn
+drafts and prompts for sequential ACP drivers wait locally. Only never-submitted `waiting` drafts can
+auto-flush on idle. The live stream and overview share a single dispatcher keyed by terminal and ordered
+by sequence. A stop reserves that terminal before the request goes out. A plain stop pauses drafts,
+while stop-and-merge submits the selected batch once. Drafts are scoped to the connection and computer.
+Reopening the same tool session under a different terminal restores them paused. The computer-owned
+hook outbox uses `withdraw` and `release` separately. Its truncated preview is never used as a prompt.
+
+On Windows a duplicate interrupt during cancellation preserves input for the next turn. Codex buffers
+input while `turn/start` has no ID yet and ignores a completion for a different turn. A merged user
+echo carries the first operation ID in `op` and the complete ordered list in `ops`.
 
 A chat is a terminal whose program is not drawn on a screen: the computer runs Claude Code or Codex through the
 tool's own structured mode, and the terminal's output is the conversation's events, one JSON object a line. It is
@@ -983,8 +1110,8 @@ for that session without modifying global tool settings: Claude Code receives `-
 `MCP_TOOL_TIMEOUT=300000`), Codex receives `-c mcp_servers.remote_ai.{command,args,tool_timeout_sec,startup_timeout_sec}`
 on `codex app-server`, and Antigravity CLI receives `mcpServers` in ACP `session/new` / `session/load`. The stdio
 bridge accepts both newline-delimited JSON and `Content-Length` framed JSON-RPC messages. Because Antigravity CLI
-aborts MCP tool calls at 180 seconds and spills outputs above ~10 KB UTF-8 to disk, calls from `agy` enforce a 168-second
-budget on both `ask_ai` and `start_collaboration` confirmation waits, and head-tail fold replies above 8,600 UTF-8 bytes
+aborts MCP tool calls at 180 seconds and spills outputs above ~10 KB UTF-8 to disk, calls from `agy` wait
+at most 168 seconds (`ask_ai`, `ask_result`, and the `start_collaboration` confirmation), and one reply stays within 8,600 UTF-8 bytes
 so responses return inline cleanly. `tools/list`
 omits the caller itself in `ask_ai` and embeds each peer's current quota and tight (>=80%) warning from `Quotas.cs`.
 CLI-level tool permission prompts for `ask_ai` and `start_collaboration` are auto-approved (the latter uses Remote AI's
@@ -993,6 +1120,20 @@ peer runs in `read` mode without MCP (preventing recursion), receives a compact 
 turn, automatically denies write/command permission prompts
 (allowing only read/search inspection on ACP), reuses its read-only session for the same tool, resolved model and effort unless `fresh: true`, and is
 disposed together with any temporary config file when the caller chat closes.
+
+A consultation is not bound to the call that began it (`agent-windows/Consultations.cs`). One call waits 168 seconds
+for `agy` and 240 seconds for other callers. When the peer has not finished by then, `ask_ai` returns a normal
+(non-error) result that says it is still at work and gives `ask_id`, the time spent, the latest step and the text
+written so far; the peer goes on. `ask_result(ask_id, offset?, stop?)` waits for the same question again, for as long
+as one call may, and returns the answer. An answer longer than one reply is given in pages: the result ends with the
+`offset` to continue from. The last 20 ended questions of a conversation can be fetched again. `stop: true` ends the
+question and returns what had been written. Questions to the same peer session are answered in the order asked.
+A question ends early when it is stopped this way, when the caller's turn is stopped, when the caller chat closes,
+when the first `ask_ai` call is cancelled before its `ask_id` was returned, or when the peer gives no event for 30
+minutes. Cancelling an `ask_result` call only ends the wait. A failure is returned with `isError: true`, its cause,
+and the text written before it.
+
+On Windows the caller receives `task` events with `kind: "consult"`, `id: "consult-<ask_id>"`, `task_id: "<ask_id>"`, `terminal: ""`, `tool`, `title`, `question`, `started` (Unix milliseconds) and `state`. The same card updates in place from `queued` or `running` with a progress `note` to `completed` with `said`, or `failed` / `cancelled` with `error` and a final `ended` timestamp. The question and answer previews are limited to 500 characters each. A single MCP wait expiring does not end the card. It expands inline and never opens a writable terminal. Delegated work retains a separate child terminal that can be opened from its parent even while omitted from the top-level list.
 
 On Windows, `ask_ai` and `delegate_task` advertise cached default and representative models in `tools/list`.
 Both accept a model ID, display name or family alias. For example, `astra` selects the newest Astra version
@@ -1051,13 +1192,21 @@ What the phone sees:
   "started", "ended"?, "kind"?, "note"? (why it waits, or who took it over), "after"?, "files"?, "read"?, "turns"? (how often it was given more), "model"?, "effort"? and "default_model"? (Windows, when the CLI default was requested and is known), "error"?, "worktree"?, "branch"?, "question"? and "choices"? (while waiting),
   "said"? (first line of the result)}`. The same `id` again updates the card in place.
 - The task's terminal in the list carries `parent` (the giver's terminal id) and `task` (the 8-hex id); the relay keeps
-  both. The pages leave a task out of the lists while its giver is listed, unless it waits for a confirmation.
-- The conversation pages show the card in place of the `派给 …` step of the call, open the task's conversation from it
-  (`chat/?id=<terminal>&from=task`, whose back arrow returns), and fold user items that begin with `【子任务结果】` or
-  `【子任务提问】`.
-
-Tasks are kept in memory: the program restarts for an update only when every conversation is quiet, so no task is
-running then.
+  both. With `task-links`, terminal and session entries can also carry `child`. Its `task_id` is the 8-hex id or,
+  for historical work without a receipt, the worker session id. `state` accepts the event states above plus `history`
+  and `interrupted`. Optional fields are `parent_tool` and `parent_session` together (current handover segment),
+  `title` (80 characters), `said` (200), `started` and `ended` (Unix milliseconds). The outer tool identifies the worker.
+  The relay validates the fields and keeps separate budgets of 200 main and 200 worker records. A worker does not
+  consume a project's allowance of 15 saved conversations.
+- Lists, tabs and counts include main conversations only. The parent shows running tasks and links directly to a
+  pending confirmation. Search includes workers and their parent titles. Unresolved tasks stay under 历史子任务.
+  An initially collapsed task card combines events with `【子任务结果】` from the transcript, expands to the result
+  and links to the original conversation. A `【子任务提问】` remains folded. Internal messages never supply a title.
+- The computer atomically saves up to 2,000 local index entries in `task-links.json`. It recognizes a dispatched
+  prompt before listing, then matches the request against unique `delegate_task` calls in the background. It resumes
+  from complete lines and preserves corrupt files as `.bad`. Deleting a parent does not delete child transcripts.
+  An older computer ignores the file and only reports live parent ids. An older relay can drop `child` and retain
+  `kind: "子任务"`, so a new page groups those records without claiming an owner. Old pages may still list workers.
 
 Claude permission suggestions are validated by the computer before offering `always`, both for chats
 (Windows and Python Linux) and Windows `PermissionRequest` hooks. Only a complete `addRules` / `allow`
@@ -1077,10 +1226,10 @@ The events (`t` names the kind; `at` is the computer's time in milliseconds):
 
 | `t` | Fields | Means |
 | --- | --- | --- |
-| `state` | `state`: `starting`, `busy`, `confirm`, `idle`, `ended`; `at`, optional `working_mode` | Busy sub-modes include `monitoring` for background tasks and `compacting` for Codex context compaction. A new state without a mode clears the previous mode. |
+| `state` | `state`: `starting`, `busy`, `confirm`, `idle`, `ended`; `at`, optional `working_mode` | Busy sub-modes include `monitoring` for background tasks and `compacting` for Codex or Windows Claude Code context compaction. A new state without a mode clears the previous mode. |
 | `session` | `session` | the conversation's id in its tool, once known |
 | `history` | `messages` (as `/api/conversation` gives them: `role` including `switch` with `tool` and label `text`, plus `detail`, `result`), `more` | what was said before, where a saved or handed-over conversation is gone on with; it comes before what follows |
-| `item` | `id`, `kind` (`user`, `text`, `thought`, `step`, `note`), `text`, `at`; a `user` item may have `op` (the phone's operation id it came of); a `step` has `name`, `detail` (the command, or the file), `state: "run"` | something said or done begins |
+| `item` | `id`, `kind` (`user`, `text`, `thought`, `step`, `note`), `text`, `at`; a `user` item may have `op` and `ops` (merged operation IDs); a `step` has `name`, `detail` (the command, or the file), `state: "run"` | something said or done begins |
 | `more` | `id`, `text` | more of a text or thought, as it is written |
 | `set` | `id`, `text` | the whole text, once its tool says it; replaces what came in pieces |
 | `out` | `id`, `text` | more of what a step prints; at most 60,000 characters a step |
@@ -1307,9 +1456,9 @@ what is its own:
 
 | way | name | what it does | where |
 | --- | --- | --- | --- |
-| the application's own channel | `codex-desktop` | `say` while ready or working, `stop` of the one turn that is named | Codex's Windows desktop app, a supported version, a verified open conversation |
+| the application's own channel | `codex-desktop` | `say` by direct input or desktop queue and wake, `stop` only with a named turn on the direct channel | Codex's Windows desktop app, a supported version, a verified open conversation |
 | the tool's hooks | `hook` | `answer` to a request for permission; `say` left for a conversation at work, handed over when it stops; `stop` before its next step | Claude Code and Codex in any program, for the hooks they run |
-| the tool's own way to a conversation that sits idle | `wake` | `say`: the conversation is woken where it is | Claude Code by its messages between conversations (the desktop app's conversations too); Codex's command line by `codex queue`, never the desktop app's |
+| the tool's own way to a conversation that sits idle | `wake` | `say`: the conversation is woken where it is | Claude Code by its messages between conversations (the desktop app's conversations too), Codex CLI by `codex queue` |
 | closing its program | `process` | `end` | where the computer knows for certain which program has it (`can_takeover`) |
 
 One place on the computer decides this (`Ways.cs`), for the list the phone is shown and for carrying out what
@@ -1408,8 +1557,8 @@ Background completion reminders use an explicit completion token from a Claude s
 
 ## Codex desktop conversation control (Windows)
 
-`codex-desktop-control` identifies the Windows agent's native-control protocol support. A session advertises
-`transport: "codex-desktop"` only after a fresh owner discovery and snapshot from the supported application,
+`codex-desktop-control` identifies the Windows agent's native-control protocol support. The direct channel advertises
+`transport: "codex-desktop"` after a fresh owner discovery and snapshot from the supported application,
 with its working directory matching the folder discovered by the computer (whether or not it is a Remote AI
 project). `reach` contains `say` while ready and while it
 works (both by the channel: `thread-follower-start-turn` to one that is ready; to one at work the
@@ -1418,10 +1567,9 @@ the message as its box would restore it, `{"text", "context": {"workspaceRoots",
 "collaborationMode"}}`; its answer names the running turn), and `stop` when one active turn is identified. While the
 conversation shows a request of its own (`requests` in its state, or flags on its runtime status) the channel
 takes no message, and `say` goes by the hooks where they tell of it (`ways.say: "hook"`). `turn` names that execution. Cached capabilities expire after 15 seconds;
-every mutation opens a fresh connection and checks ownership and the discovered working folder again. Expired or incompatible
-connections do not fall back to a second backend or Codex queue. What they fall back on is the tool's hooks, which
-run in the application's own process: a message left for a conversation at work is handed to it when it stops.
-A conversation of the desktop app that sits idle, without the application's channel, cannot be told.
+each direct mutation opens a fresh connection and checks ownership and the discovered working folder again.
+When the channel is unavailable, a hook that can take a message has priority over desktop queue delivery.
+No failed dispatch is replayed on a second channel.
 
 The embedded reader sends `POST /api/conversation`:
 
@@ -1437,11 +1585,17 @@ provide a permission request continue to use `session_answer`; native approvals 
 
 ### Windows desktop conversation discovery and control
 
-On the Windows installation of Codex `26.1117.4957.0`, the legacy `codex-ipc` pipe was absent.
-The Windows agent checks the pipe before connecting. Opening the composer remains a separate
-capability. An available hook can accept a follow-up or hold a stopped conversation for input.
-Otherwise the phone shows how to continue on the computer or open a copy. `codex queue` is
-reserved for the command-line route.
+Windows Codex `26.1117.4957.0` and `26.1218.5643.0` did not expose the legacy `codex-ipc` pipe.
+Starting with package `26.1218.5643.0`, a live desktop session can additionally advertise
+`ways.say` and `transport` as `codex-desktop` for queue delivery. This alone grants no stop or
+approval capability. The agent checks that the single writer belongs to the registered desktop
+package, rechecks it at dispatch, and validates the working directory and remote permission.
+It runs that package's `resources\codex.exe queue --thread <uuid> --message <text>` without `--resume`.
+Only a queue receipt naming the same thread and a message UUID triggers `codex://threads/wake/<uuid>`
+via the package's `ChatGPT.exe`. Only the thread ID appears in the link. The desktop app reads its
+queue and resumes the thread. No second writer is started. The durable `accepted` receipt with
+`now: false` confirms queue acceptance and a wake request, not a new turn or a model response.
+An ambiguous dispatch stays `unknown`. Opening the composer remains a separate capability.
 
 Claude Code can publish a live owner record before writing its first transcript. The Windows
 agent uses `ClaudeSessions.LiveSessions` for both registered projects and eligible external
@@ -1523,7 +1677,7 @@ messages are persisted separately on the computer until handed over, withdrawn o
 
 Implementation: `CodexDesktopControl.cs` uses the installed package's `codex-ipc` named pipe, verifies the
 server process and package path, and exchanges length-prefixed UTF-8 JSON (4-byte little-endian size,
-16 MiB maximum). The inspected package is **26.1007.2314.0**; other versions fail closed. This private
+16 MiB maximum). This channel was inspected on **26.1007.2314.0** and requires a compatible handshake. This private
 desktop protocol is distinct from app-server JSON-RPC and is not a public compatibility guarantee.
 Handshake and `thread-owner-discovery` version 1 identify the owner. Snapshot broadcasts are version 11;
 start uses `thread-follower-start-turn` version 2 with inherited thread settings, and interrupt uses
@@ -1552,19 +1706,32 @@ no terminal input or output to any log. A relay for everyone keeps the same file
 
 ## ask_ai — a conversation consults another AI here (agent 0.7.1 on Linux)
 
-A conversation the agent runs in the chat mode is offered a local MCP server named `remote_ai` with one tool, `ask_ai` (`tool`, `question`, and an optional `fresh` that starts a new context instead of continuing the seat's cached peer chat). It asks another AI tool of this machine, in the same project folder, for a read-only opinion: the agent opens a peer conversation of that tool in read-only mode, with no MCP server of its own (a consultation never recurses) and its permission asks answered on the spot — reads and searches allowed, everything else denied. The answer is the peer's turn text; a follow-up question continues the same peer context, and every peer chat and temporary config file is disposed when the caller ends.
+A conversation the agent runs in the chat mode is offered a local MCP server named `remote_ai` with `ask_ai` (`tool`, `question`, and an optional `fresh` that starts a new context instead of continuing the seat's cached peer chat). It asks another AI tool of this machine, in the same project folder, for a read-only opinion: the agent opens a peer conversation of that tool in read-only mode, with no MCP server of its own (a consultation never recurses) and its permission asks answered on the spot — reads and searches allowed, everything else denied. The answer is the peer's turn text; a follow-up question continues the same peer context, and every peer chat and temporary config file is disposed when the caller ends.
+
+An answer that takes longer than one call waits (240 seconds) is fetched with `ask_result` (`ask_id`, `offset`, `stop`), as described for Windows above; the peer is not interrupted. The Linux bridge does not forward the cancelling of a single call; stopping the caller's turn or closing it ends its open questions.
 
 The tool is handed a config file that launches this same agent as `agent.py --mcp <socket> <token>` — a stdio MCP bridge that forwards `initialize`, `tools/list` and `tools/call` to the agent's Unix-domain socket (one length-prefixed frame per call, the same framing the Windows named pipe uses). The socket's file name is derived from the data folder's path, and the socket is owner-only. The tool list the caller sees names the machine's other chat-capable tools with the same quota hints the leader prompts use.
+
+## 额度用尽后的转交
+
+带 `limit-handover` 能力的电脑端在单聊额度用尽时上报终端字段 `limit`。协作成员、子任务和短时限流 `rate_limit` 不进入这个流程。未声明能力时沿用原界面。
+
+- `tool` 为原工具，`run` 标识这次暂停，`state` 取 `paused`、`waiting`、`switching` 或 `failed`。`resets` 为 Unix 秒，0 表示未知。`suggest` 和 `remaining` 是推荐工具与剩余百分比。`target` 和 `error` 用于显示转交目标及失败原因。`auto` 表示自动转交设置。检查点和交接内容只保留在电脑端。
+- `action=limit` 携带 `id`、`terminal`、`run` 和 `choice`。`switch` 需提供 `tool`，可选 `model` 和 `effort`，不能提高权限。`wait` 要求已知重置时间。`cancel` 取消已安排的继续。电脑端拒绝过期的 `run`。
+- `waiting` 保留预约时的重置时间。会话握手中、目录正在转交或对话尚未空闲时，电脑端稍后再试。超过重置时间 24 小时、会话已更换、工具停用或缺失、对话加入协作时，电脑端取消预约并以 `failed` 和 `error` 说明原因。用户发言或关闭对话会清除预约。发送前先记录本次续发，重启后不重复发送。预约和续发失败时 `target` 为空。
+- 带 `limit` 的单终端查询和事件流同时返回 `device.tool_policy`，策略变化时即使没有新消息也更新。客户端仅推荐当前允许自动使用的工具，电脑离线时禁用额度操作。
+- `switching` 期间，`action=stop` 携带 `terminal`、`id` 和当前 `run` 可取消本次转交，`close` 同时关闭原对话。接手后保留终端编号，电脑端用 `limit_from` 标记来源，更新工具和会话。若首个事件是审批请求，客户端仍用 `answer` 回答。
+- `settings_read`、设备上报和 `settings_change` 使用布尔字段 `limit_auto`，默认关闭。自动转交仅选 `auto`、`ready` 且已知有余量的工具，每次最多一次。
 
 ## Usage limits as the tools tell them (agent 0.7.1 on Linux)
 
 The Linux agent reads the same three quota sources the Windows program does, and keeps what each said in `quotas/<tool>.json` (0600) in its data folder; a report carries `quotas` in its info, projected by the relay to per-tool windows (`name`, `used` 0..100, `resets`, and a `group` label for Antigravity CLI's secondary pools; a window whose time is over is left out). Only the share used and when it starts anew leave the machine, never anything of the account.
 
-- Claude Code: a `rate_limit_event` in the structured chat's stream-json (`rate_limit_info.unifiedWindows`, each with `utilization` 0..1 and `resetsAt`); heard by every conversation run in the chat mode.
-- Codex: `account/rateLimits/read` of its app-server, asked at most once in ten minutes, and the `account/rateLimits/updated` push; `primary` and `secondary` are named by their window length (`five_hour`, `seven_day`, or `<minutes>m`).
+- Claude Code: a `rate_limit_event` in the structured chat's stream-json (`rate_limit_info.unifiedWindows`, each with `utilization` 0..1 and `resetsAt`); heard by every conversation run in the chat mode. On exhaustion the agent requests a fresh `/usage` reading unless one is already in flight.
+- Codex: `account/rateLimits/read` of its app-server, polled every ten minutes and refreshed immediately on quota exhaustion, and the `account/rateLimits/updated` push; `primary` and `secondary` are named by their window length (`five_hour`, `seven_day`, or `<minutes>m`).
 - Antigravity CLI: `agy -p /usage --output-format json`, asked at most once in ten minutes where the CLI is installed; the primary Gemini/Neon pool's windows are named `five_hour`/`seven_day`, and every other model pool keeps a short group label so the phone folds them behind a toggle.
 
-The descriptions of the task tools carry these numbers, an AI whose windows are exhausted is not picked for work, and a failure that looks like a quota or rate-limit error fails over by the same patterns as on Windows. A tool that has said nothing is treated as unused.
+The descriptions of the task tools carry these numbers, an AI whose windows are exhausted is not picked for work, and a failure that looks like a quota or rate-limit error fails over by the same patterns as on Windows. Missing usage is unknown. Automatic handover requires a known positive balance.
 
 ## Teams on the Linux agent (agent 0.7.1)
 
@@ -1711,7 +1878,7 @@ Public relay spaces (`/c/<20-hex>/`) and optional self-hosted relays support end
 
 - `POST /api/git` (and WS RPC `review.*`) adds `review_notes_list`, `review_note_upsert`, `review_note_mark_sent`, and `review_note_delete` scoped by `(project, worktree)` so line/range/whole-file diff and Markdown annotations survive file switches and sync across devices. Editing a sent note clears `sentAt`.
 - Standalone PTY bridge hosts (`agent-linux/pty_host.py`, `remoted/crates/pty-host`) speak `pty-bridge-v1` (`8B` header `[u32be length][u16be opcode][u16be flags]`) with a bounded `4 MiB` UTF-8-safe circular replay buffer, monotonic `CMD_FENCED_WRITE` input barriers, and `CMD_HANDOVER` zero-downtime controller swaps so daemon restarts preserve live PTYs.
-- Native shells (Android, iOS, Windows WebView2) inject `window.RemoteCliShellDescriptor` with declarative `grants` (`native.clipboard`, `native.haptics`, `native.speech.dictation`, `native.fold.hinge`, `native.terminal.keyrail`, etc.) and coordinate double-rAF first-paint splash dismissal (`RemoteCliNative.pagePainted`) plus safe hot-swap gating (`window.RemoteAiConsoleSwapSafe`).
+- Native shells (Android, iOS, Windows WebView2) inject `window.RemoteCliShellDescriptor` with declarative `grants` (`native.clipboard`, `native.haptics`, `native.speech.dictation`, `native.fold.hinge`, `native.terminal.keyrail`, etc.) and coordinate double-rAF first-paint splash dismissal (`RemoteCliNative.pagePainted`) plus safe hot-swap gating (`shell.isSwapSafe` / `window.RemoteAiConsoleSwapSafe`).
 
 ### Windows desktop console lifecycle
 

@@ -146,7 +146,9 @@ def main():
             ask("Page.navigate", url=base + "chat/?id=" + PARENT)
             until("document.querySelector('.task')?.dataset.state === 'running'", "the running card")
             assert value("document.querySelector('.task b').textContent") == "Codex · 核对条文"
-            assert value("document.querySelector('.task .state').textContent") == "进行中"
+            assert value("document.querySelector('.task .state').textContent.startsWith('进行中 · ')")
+            clock = value("document.querySelector('.task .state').textContent")
+            until("document.querySelector('.task .state').textContent !== " + json.dumps(clock), "live child clock")
             assert value("!!document.querySelector('.task').closest('.steps')"), "the card is a row of the steps"
             assert value("document.querySelector('.step[data-task]').hidden"), "the step that gave the task out gives way to the card"
             picture("tasks-running.png")
@@ -160,19 +162,28 @@ def main():
             assert value("document.querySelectorAll('.task').length") == 1, "one card per task"
             assert value("document.querySelector('.task .state').textContent") == "已完成 · 49 秒"
             assert value("document.querySelector('.task .line').textContent") == "三条条文与原文一致，没有改动文件。"
-            until("!!document.querySelector('.relayed')", "the result, folded")
-            assert not value("[...document.querySelectorAll('.user')].some(u => u.textContent.includes('子任务结果'))"), "shown as the user's words"
-            assert value("document.querySelector('.relayed .what').textContent") == "子任务的结果已送回" and value("document.querySelector('.relayed > .text').hidden")
-            value("document.querySelector('.relayed > button').click()")
-            until("!document.querySelector('.relayed > .text').hidden && document.querySelector('.relayed > .text').textContent.includes('三条条文与原文一致')", "the result unfolded")
+            assert not value("document.querySelector('.relayed') || [...document.querySelectorAll('.user')].some(u => u.textContent.includes('子任务结果'))"), "one card, no duplicated result"
+            assert value("document.querySelector('.task-details').hidden")
+            value("document.querySelector('.task').click()")
+            until("!document.querySelector('.task-details').hidden && document.querySelector('.task-details .text').textContent.includes('三条条文与原文一致')", "the result unfolded")
             picture("tasks-completed.png")
 
             # the card opens the task's conversation; its back arrow comes back
-            value("document.querySelector('.task').click()")
+            value("document.querySelector('.task-jump').click()")
             until("location.search.includes('id=" + CHILD + "') && location.search.includes('from=task')", "the task's conversation")
             until("document.querySelector('.user')?.textContent.startsWith('【子任务】')", "the task's first words")
             value("document.getElementById('back').click()")
             until("location.search.includes('id=" + PARENT + "')", "back to the giver")
+            consult = dict(t="task", id="consult-agy-12345678", kind="consult", task_id="agy-12345678",
+                           tool="agy", title="只读请教", terminal="", started=now - 90000, question="检查条款是否适用")
+            computer.emit(PARENT, **consult, state="running", note="第 3 步 · 读取文档")
+            until("document.querySelector('.task[data-kind=consult][aria-expanded] .state')?.textContent.includes('进行中 · 1 分')", "consultation with elapsed time")
+            value("document.querySelector('.task[data-kind=consult][aria-expanded]').click()")
+            until("document.querySelector('.task[data-kind=consult][aria-expanded=true] .line')?.textContent.includes('检查条款是否适用')", "inline question")
+            picture("consult-running.png")
+            computer.emit(PARENT, **consult, state="failed", ended=now, error="工具提前退出")
+            until("document.querySelector('.task[data-kind=consult][aria-expanded=true] .line')?.textContent.includes('工具提前退出')", "inline failure")
+            assert value("document.querySelectorAll('.task').length===2 && document.documentElement.scrollWidth===390")
             assert not problems, problems
             print("tasks ui: list without the task, card running and completed in place, result folded, card opens the task and back ok")
         finally:

@@ -34,6 +34,113 @@ def free_port():
         return s.getsockname()[1]
 
 
+def empty_switch(browser, origin, out, data, prompt_log, phone, legacy):
+    """Switch an unindexed ACP conversation after a page reload, then send the draft with a file."""
+    value, until = browser.value, browser.until
+    query = "fetch('/api/terminal').then(r=>r.json()).then(j=>j.terminals.filter(t=>t.state==='running'))"
+    workspace = "" if legacy else ",worktree:true,branch:'draft-test'"
+    value("""fetch('/api/terminal',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({id:crypto.randomUUID().replaceAll('-',''),action:'start',tool:'agy',
+          form:'chat',dir:'web-shop',mode:'edit'%s})}).then(r=>r.ok)""" % workspace)
+    until(query + ".then(ts=>ts.length===1 && ts[0].status==='idle' && ts[0].session)", "ACP ready")
+    old, = value(query)
+    if legacy:
+        assert "empty" not in old
+    else:
+        assert old["worktree"] and old["branch"] == "draft-test" and old["empty"]
+    if phone:
+        browser.open(origin + "/chat/?id=" + old["id"], "document.querySelector('#standing')?.textContent==='等你的消息'",
+                     "phone ready", width=390, height=844, mobile=True, deviceScaleFactor=1)
+        value("document.querySelector('#menu').click()")
+        until("!!document.querySelector('dialog.rs[open] .rs-row')", "chat options")
+        assert not value("document.querySelector('dialog.rs[open]').innerText.includes('在终端界面中继续')")
+        value("history.back()")
+        until("!document.querySelector('dialog.rs[open]')", "back to chat")
+        button, tab, field, chip, submit = "#params-btn", ".rs-agent-tab", "#box", ".attach-chip", "#send"
+        model = "Array.from(document.querySelectorAll('dialog.rs[open] .rs-row')).find(b=>b.textContent.includes('Astra'))"
+    else:
+        if sys.argv[4] == "restore":
+            good = [".remote-ai/attachments/20261227-123456-abcdef-%d.txt" % n for n in range(5)]
+            paths = ["../bad.txt", ".remote-ai/attachments/../bad.txt", 42, good[0], *good]
+            value("localStorage.setItem('rcli-drafts-v2', JSON.stringify(%s))" %
+                  json.dumps({"rcli-draft:t:%s:attachments" % old["id"]: json.dumps(paths)}))
+        browser.open(origin + "/console/", "!!document.querySelector('.proj .th-row')", "reloaded", **WIDE)
+        value("document.querySelector('.proj .th-row').click()")
+        button, tab, field, chip, submit = ".tool-switch-btn", ".tsp-tool-tab", ".composer textarea", ".pic-chip", ".composer button[type=submit]"
+        model = """document.querySelector('.tsp-row[data-model="gpt-6.2-astra"]')"""
+    until(f"!!document.querySelector('{button}') && !!document.querySelector('input[type=file]')", "composer")
+    if sys.argv[4] == "restore":
+        labels = value("Array.from(document.querySelectorAll('.pic-chip'), n=>n.textContent.trim())")
+        assert len(labels) == 4 and all(s.startswith("%d.txt" % i) for i, s in enumerate(labels)), labels
+        browser.picture(out / "restore.png")
+        print("restored four unique validated paths")
+        return
+    value(f"""(b=>{{b.value='只读请教 首条草稿'; b.dispatchEvent(new Event('input',{{bubbles:true}}))}})(document.querySelector('{field}'))""")
+    value("""(input=>{const d=new DataTransfer();d.items.add(new File(['test'],'draft.txt',{type:'text/plain'}));
+        input.files=d.files; input.dispatchEvent(new Event('change',{bubbles:true}))})(document.querySelector('#write input[type=file], .composer input[type=file]'))""")
+    until(f"!!document.querySelector('{chip}')", "attachment ready")
+    if legacy:
+        value("window.confirm = () => false")
+    value(f"document.querySelector('{button}').click()")
+    until(f"""!!document.querySelector('{tab}[data-tool="codex"]')""", "Codex tab")
+    value(f"""document.querySelector('{tab}[data-tool="codex"]').click()""")
+    until("!!" + model, "Astra")
+    assert value(f"Array.from(document.querySelectorAll('{tab}')).every(b=>b.scrollWidth<=b.clientWidth+1)"), "overlapping AI labels"
+    browser.picture(out / "select.png")
+    if not legacy:
+        value(model.replace("Astra", "GPT-5.4").replace("gpt-6.2-astra", "gpt-5.4") + ".click()")
+        until("document.querySelector('dialog.rs[open],.tool-switch-pop')?.innerText.includes('新 AI 启动失败')", "rejected model")
+        assert value(query + ".then(ts=>ts.length===1 && ts[0].id==='%s')" % old["id"])
+        assert value(f"document.querySelector('{field}').value==='只读请教 首条草稿' && !!document.querySelector('{chip}')")
+        browser.picture(out / "retry.png")
+    value(model + ".click()")
+    if legacy and not value("fetch('/api/terminal?terminal=%s&after=0').then(r=>r.json()).then(j=>j.chunks.some(c=>c.data.includes('\"empty\"')))" % old["id"]):
+        confirm = "#rs-confirm" if phone else ".dlg .switch-confirm"
+        until(f"!!document.querySelector('{confirm}')", "in-app confirmation with native dialogs disabled")
+        until(f"""(b=>{{const r=b.getBoundingClientRect(); return r.bottom<=innerHeight &&
+            b.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}})(document.querySelector('{confirm}'))""",
+              "confirmation is on screen")
+        time.sleep(.3)
+        browser.picture(out / "confirm.png")
+        value(f"document.querySelector('{confirm}').click()")
+    until(query + ".then(ts=>ts.length===1 && ts[0].model==='gpt-6.2-astra' && ts[0].status==='idle')", "switched")
+    new, = value(query)
+    assert all(new.get(k) == old.get(k) for k in ("dir", "mode", "branch", "worktree")) and new["tool"] == "codex"
+    if not legacy:
+        entries = value("fetch('/api/terminal').then(r=>r.json()).then(j=>j.terminals.map(t=>[t.tool,t.state,t.empty]))")
+        assert entries == [["codex", "running", True]], entries
+        if not phone:
+            until("!Array.from(document.querySelectorAll('.proj .th-row')).some(row=>row.textContent.includes('Antigravity'))", "old row removed")
+    kept = f"document.querySelector('{field}')?.value==='只读请教 首条草稿' && /astra/i.test(document.querySelector('{button}')?.textContent) && !!document.querySelector('{chip}')"
+    until(kept, "draft and attachment preserved")
+    assert not value("!!document.querySelector('.tool-switch-btn.is-staged,#switch-bar:not([hidden])')"), "staged empty chat"
+    browser.picture(out / "switched.png")
+    if not legacy:
+        value(f"document.querySelector('{button}').click()")
+        if phone:
+            params = "Array.from(document.querySelectorAll('dialog.rs[open] .rs-row')).find(b=>b.textContent.includes('思考深度与权限'))"
+            until("!!" + params, "parameters")
+            value(params + ".click()")
+            until("""!!document.querySelector('button[data-value="high"]')""", "thinking effort")
+            value("""document.querySelector('button[data-value="high"]').click();document.querySelector('#params-apply').click()""")
+        else:
+            until("!!document.querySelector('.tsp-head select option[value=high]')", "thinking effort")
+            value("((s)=>{s.value='high';s.dispatchEvent(new Event('change',{bubbles:true}))})(document.querySelector('.tsp-head select'))")
+        until(query + ".then(ts=>ts.length===1 && ts[0].effort==='high' && ts[0].empty)", "changed thinking effort")
+        final, = value(query)
+        assert final["id"] != new["id"] and final["worktree"] == old["worktree"] and final["mode"] == old["mode"]
+        until(kept + (" && location.search.includes('%s')" % final["id"] if phone else " && !document.querySelector('.tool-switch-pop')"), "draft after effort change")
+    assert not (data / "handovers.json").exists()
+    assert value("document.documentElement.scrollWidth <= innerWidth && !window.__errors.length")
+    value(f"document.querySelector('{submit}').click()")
+    until(f"document.querySelector('{field}')?.value==='' && !document.querySelector('{chip}')", "sent")
+    until(query + ".then(ts=>ts.length===1 && !!ts[0].outcome)", "reply")
+    prompt = json.loads(prompt_log.read_text(encoding="utf-8").splitlines()[-1])["text"]
+    assert "只读请教 首条草稿" in prompt and "draft.txt" in prompt and "【对话交接】" not in prompt
+    browser.picture(out / "sent.png")
+    print("empty chat: Agy to Codex Astra, permissions, draft and attachment OK", "legacy fallback" if legacy else "retry, worktree and effort OK")
+
+
 def main():
     chrome, out = sys.argv[1], Path(sys.argv[2])
     program = Path(sys.argv[3] if len(sys.argv) > 3 else ROOT / "agent-windows" / "bin") / "RemoteCliAgent.exe"
@@ -69,21 +176,24 @@ def main():
         compact_gate = base / "finish-compaction"
         environment = homes.environment(RCLI_PASSWORD=PASSWORD, STANDIN_MODEL_LOG=str(model_log),
                                         STANDIN_COMPACT_GATE=str(compact_gate),
-                                        STANDIN_SAVE_TRANSCRIPT="1", STANDIN_PROMPT_LOG=str(prompt_log))
+                                        STANDIN_SAVE_TRANSCRIPT="1", STANDIN_TEAM_AUTO="1", STANDIN_PROMPT_LOG=str(prompt_log))
+        if len(sys.argv) > 4:
+            environment["STANDIN_REFUSE_MODEL"] = "gpt-5.4"
         (data / "quotas").mkdir()
         (data / "quotas" / "claude.json").write_text(json.dumps({
             "tool": "claude", "why": "", "at": int(time.time() * 1000),
             "windows": [dict(name=str(i), used=n, resets=0) for i, n in enumerate((50, 50.1, 79.9, 80))],
         }), encoding="utf-8")
         tools = homes.stand_ins(temporary)
-        for name in ("claude", "codex"):
+        for name in (("claude", "codex", "agy") if len(sys.argv) > 4 else ("claude", "codex")):
             (tools / (name + ".cmd")).write_text('@if "%%1"=="--help" (echo stand-in) else ("%s" "%s" %s %%*)\r\n'
                                                  % (sys.executable, ROOT / "tests" / "chat_standin.py", name), encoding="mbcs")
         environment["PATH"] = str(tools) + ";" + environment["PATH"]
         port = free_port()
         (data / "config.json").write_text(json.dumps({"Server": "http://127.0.0.1:%d" % port, "RemoteEnabled": True, "RemoteMaxMode": "full",
                                                       "RemoteDirs": ["web-shop=" + str(shop), "notes=" + str(notes)]}), encoding="utf-8")
-        relay = subprocess.Popen([sys.executable, str(ROOT / "relay" / "server.py"), "--host", "127.0.0.1", "--port", str(port), "--data", str(base / "relay"),
+        server = Path(sys.argv[5]) if len(sys.argv) > 5 else ROOT / "relay" / "server.py"
+        relay = subprocess.Popen([sys.executable, str(server), "--host", "127.0.0.1", "--port", str(port), "--data", str(base / "relay"),
                                   "--web", str(ROOT / "web")], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run([str(program), "--set-password", str(data)], input=PASSWORD.encode(), check=True)
         agent = subprocess.Popen([str(program), "--data", str(data)], env=environment)
@@ -105,6 +215,9 @@ def main():
 
             # ---- the list: conversations by project, each once; today badges and sidebar filters
             browser.open(origin + "/console/#p=" + PASSWORD, "!!document.querySelector('.proj')", "the console's projects", **WIDE)
+            if len(sys.argv) > 4:
+                compact_gate.touch()
+                return empty_switch(browser, origin, out, data, prompt_log, sys.argv[4] == "phone", len(sys.argv) > 5)
             # The first scan of the fixture histories can finish after the first 20-second overview poll.
             deadline = time.monotonic() + 40
             while value("document.querySelectorAll('.proj .th-row').length") != 3:
@@ -230,8 +343,11 @@ def main():
             assert value("Array.from(document.querySelectorAll('.ctx-item')).find(n => n.textContent.startsWith('转发给其他对话…')).disabled"), "forwarding is disabled when no other open conversation exists"
             assert value("Array.from(document.querySelectorAll('.ctx-item')).find(n => n.textContent.startsWith('停止这一轮')).disabled"), "a stop of what does not run is greyed"
             assert on_top(".ctx-menu .ctx-item"), "the menu is on top"
+            press(".ctx-item .ctx-label", "转为协作…")
+            until("document.querySelector('.promote-source')?.innerText.includes('恢复原对话')", "saved session promotion")
+            assert listed() == [], "opening setup does not resume or send"
             value("window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
-            until("!document.querySelector('.ctx-menu')", "the menu closed")
+            until("!document.querySelector('.ctx-menu,.dlg')", "the menu closed")
 
             # ---- a saved conversation is gone on with by a message: a chat that runs it, listed once; thought expands without clipping
             value("""window.reads = [];
@@ -492,6 +608,20 @@ def main():
             last_claude = claude_prompts[-1]
             assert "--resume" in last_claude["args"] and last_claude["args"][last_claude["args"].index("--resume") + 1] == SAVED, last_claude["args"]
             assert last_claude["text"].startswith("【对话交接】上面你暂停之后，我切到 Codex"), last_claude["text"]
+            value("(b => { b.value = '优先审查表 2'; b.dispatchEvent(new Event('input',{bubbles:true})); })(document.querySelector('.composer textarea'))")
+            press(".head-actions .promote-btn", "转为协作")
+            until("document.querySelector('.promote-plan .seg .on')?.innerText==='会审'", "default to panel")
+            press(".promote-goals button", "使用输入框草稿")
+            assert value("document.querySelector('.promote-goal').value") == '优先审查表 2'
+            press(".promote-goals button", "论文精修")
+            assert value("document.querySelector('.promote-goal').value.includes('稿件版本')")
+            press(".promote-plan .team-row .seg button", "5 轮")
+            assert on_top(".dlg-foot .primary")
+            time.sleep(.25)
+            browser.picture(out / "promote-desktop.png")
+            press(".dlg-foot button", "取消")
+            until("!document.querySelector('.dlg')", "cancel promotion")
+            assert value("document.querySelector('.composer textarea').value") == '优先审查表 2'
             assert "继续核对优惠券边界" in last_claude["text"] and "【现在的要求】\n回到 Claude 汇总确认" in last_claude["text"], last_claude["text"]
             assert "下面是我在另一段对话里的进展" not in last_claude["text"], last_claude["text"]
 
@@ -522,19 +652,108 @@ def main():
             assert value("Array.from(document.querySelectorAll('.file-row-wrap')).find(n => n.querySelector('.file-name')?.textContent === 'app.js')?.querySelector('.rec-tag')?.textContent") == "刚改"
             assert not value("Array.from(document.querySelectorAll('.file-row-wrap')).find(n => n.querySelector('.file-name')?.textContent === 'a-old.txt')?.querySelector('.rec-tag')")
             assert value("Array.from(document.querySelectorAll('.file-row-wrap')).filter(n => getComputedStyle(n, '::before').content !== 'none').length") == 0, "no left accent stripes on file rows"
+            assert value("document.querySelector('.fm-bar [data-cmd=explorer]').hidden"), "no shell in a regular browser"
+            value("""window.shellEvents = []; window.chrome.webview = { postMessage(msg) {
+              if (msg.startsWith('project-files:')) shellEvents.push(JSON.parse(msg.slice('project-files:'.length)));
+            } }""")
             value("document.querySelector('.files-sort-btn').click()")
             until("Array.from(document.querySelectorAll('.file-row-wrap .file-name')).map(n => n.textContent)[1] === 'app.js'", "sorted by recent modified")
             value("Array.from(document.querySelectorAll('.files-controls .filter-pill')).find(b => b.textContent.startsWith('今日')).click()")
             until("document.querySelectorAll('.file-row-wrap').length === 1", "today file filter")
             assert file_names() == ["app.js"], file_names()
+            assert on_top('.fm-bar [data-cmd=explorer]')
+            assert value("new Set(Array.from(document.querySelectorAll('.fm-bar button:not([hidden])'), b => b.offsetTop)).size") == 1
+            value("document.querySelector('.fm-bar [data-cmd=explorer]').click()")
+            assert value("shellEvents.pop()") == {"action": "open", "dir": "web-shop", "paths": [""]}
             browser.picture(out / "files.png")
             value("Array.from(document.querySelectorAll('.files-controls .filter-pill')).find(b => b.textContent.startsWith('全部')).click()")
             until("document.querySelectorAll('.file-row-wrap').length >= 3", "all files restored")
 
+            # Select, preview, copy across folders, rename and drag via the tree.
+            def file_event(name, event="click", modifiers=""):
+                value(f"""document.querySelector('[data-entry="{name}"] [data-open]').dispatchEvent(
+                  new MouseEvent('{event}', {{bubbles:true, cancelable:true, {modifiers}}}))""")
+
+            def file_key(key, modifiers=""):
+                value(f"""document.querySelector('.files-panel').dispatchEvent(
+                  new KeyboardEvent('keydown', {{key:'{key}', bubbles:true, cancelable:true, {modifiers}}}))""")
+
+            value("document.querySelector('.file-wide-btn').click()")
+            until("!!document.querySelector('.file-wide')", "expanded file manager")
+            file_event("docs", "contextmenu")
+            value("document.querySelector('.fm-menu[open] [data-cmd=explorer]').click()")
+            assert value("shellEvents.pop()") == {"action": "open", "dir": "web-shop", "paths": ["docs"]}
+            file_event("app.js", "contextmenu")
+            value("document.querySelector('.fm-menu[open] [data-cmd=reveal]').click()")
+            assert value("shellEvents.pop()") == {"action": "reveal", "dir": "web-shop", "paths": ["app.js"]}
+            file_event("app.js")
+            until("document.querySelector('.file-side-preview .fpreview-code')?.innerText.includes('b.count')", "preview beside list")
+            assert on_top('.fm-bar [data-cmd=copy]')
+            assert value("[innerWidth,document.documentElement.clientWidth,document.documentElement.scrollWidth,document.body.scrollWidth]") == [1440] * 4
+            assert value("Array.from(document.querySelectorAll('.file-scroll,.file-content,.fm-bar,.files-top-row')).every(n => n.scrollWidth <= n.clientWidth + 1)")
+            browser.picture(out / "explorer.png")
+            file_event("a-old.txt", modifiers="ctrlKey:true")
+            assert value("document.querySelectorAll('.fm-picked').length") == 2
+            file_key("c", "ctrlKey:true")
+            assert value("shellEvents.pop()") == {"action": "copy", "dir": "web-shop", "paths": ["app.js", "a-old.txt"]}
+            file_event("docs", "dblclick")
+            until("!!document.querySelector('[data-entry=\"notes.md\"]')", "entered destination")
+            value("document.querySelector('.fm-bar [data-cmd=explorer]').click()")
+            assert value("shellEvents.pop()") == {"action": "open", "dir": "web-shop", "paths": ["docs"]}
+            file_key("v", "ctrlKey:true")
+            until("document.querySelectorAll('.file-row-wrap').length === 3", "copied both items")
+            for f in ("a-old.txt", "app.js"):
+                assert (shop / "docs" / f).read_bytes() == (shop / f).read_bytes()
+            file_event("app.js", "contextmenu", "clientX:1438,clientY:898")
+            until("!!document.querySelector('.fm-menu[open]')", "context menu")
+            assert on_top('.fm-menu [data-cmd=rename]')
+            browser.picture(out / "file-menu.png")
+            value("document.querySelector('.fm-menu [data-cmd=rename]').click()")
+            until("!!document.querySelector('.fm-dialog[open] input')", "rename dialog")
+            value("document.querySelector('.fm-dialog input').value='副本.js'; document.querySelector('.fm-dialog button:last-child').click()")
+            until("!!document.querySelector('[data-entry=\"副本.js\"]')", "renamed")
+            assert (shop / "docs/副本.js").is_file() and not (shop / "docs/app.js").exists()
+            file_event("notes.md")
+            until("document.querySelector('.file-side-preview .fpreview-md')?.textContent.includes('结算说明')", "markdown pane")
+            browser.picture(out / "file-notes.png")
+            until("!!document.querySelector('.tree-item[data-folder=\"\"]')", "root drop target")
+            tree_menu = """document.querySelector('.tree-item[data-folder=""]').dispatchEvent(
+              new MouseEvent('contextmenu', {bubbles:true, cancelable:true, clientX:65, clientY:195}))"""
+            file_key("c", "ctrlKey:true")
+            value(tree_menu)
+            value("document.querySelector('.fm-menu[open] [data-cmd=explorer]').click()")
+            assert value("shellEvents.pop()") == {"action": "open", "dir": "web-shop", "paths": [""]}
+            value(tree_menu)
+            value("document.querySelector('.fm-menu[open] [data-cmd=paste]').click()")
+            until("document.querySelector('.fm-status').textContent.includes('已复制 1/1')", "paste into tree root")
+            assert (shop / "notes.md").read_bytes() == (shop / "docs/notes.md").read_bytes()
+            value("delete window.chrome.webview")
+            value("""(() => {
+              const source = document.querySelector('[data-entry="副本.js"] [data-open]');
+              const root = document.querySelector('.tree-item[data-folder=""]');
+              const dataTransfer = new DataTransfer();
+              const event = type => new DragEvent(type, {dataTransfer,bubbles:true,cancelable:true});
+              source.dispatchEvent(event('dragstart')); root.dispatchEvent(event('dragover')); root.dispatchEvent(event('drop'));
+              source.dispatchEvent(event('dragend'));
+            })()""")
+            until("document.querySelector('.fm-status').textContent.includes('已移动 1/1')", "moved to tree root")
+            assert (shop / "副本.js").read_bytes() == (shop / "app.js").read_bytes()
+            assert not (shop / "docs/副本.js").exists()
+            file_key("n", "ctrlKey:true,shiftKey:true")
+            until("!!document.querySelector('.fm-dialog[open] input')", "new folder")
+            value("document.querySelector('.fm-dialog input').value='资料'; document.querySelector('.fm-dialog button:last-child').click()")
+            until("!!document.querySelector('[data-entry=\"资料\"]')", "created folder")
+            assert (shop / "docs/资料").is_dir()
+            file_event("资料")
+            file_key("Delete")
+            until("!!document.querySelector('.fm-dialog .danger')", "delete confirmation")
+            assert value("document.activeElement.textContent") == "取消"
+            value("document.querySelector('.fm-dialog button').click()")
+            assert (shop / "docs/资料").is_dir()
+            value("document.querySelector('.file-wide-btn').click()")
             # Open docs/notes.md in the right pane, switch to another project's conversation and back: preview & folder must be remembered.
-            value("Array.from(document.querySelectorAll('.file-row-wrap .file-row')).find(b => b.querySelector('.file-name')?.textContent === 'docs').click()")
             until("Array.from(document.querySelectorAll('.file-row-wrap .file-name')).some(n => n.textContent === 'notes.md')", "entered docs folder")
-            value("Array.from(document.querySelectorAll('.file-row-wrap .file-row')).find(b => b.querySelector('.file-name')?.textContent === 'notes.md').click()")
+            file_event("notes.md", "dblclick")
             until("document.querySelector('.fpreview-name')?.textContent === 'notes.md' && document.querySelector('.fpreview-md')?.textContent.includes('结算说明')", "opened notes.md preview")
             value("Array.from(document.querySelectorAll('.proj .th-row')).find(n => n.textContent.includes('整理周报')).click()")
             until("document.querySelector('.head-title')?.textContent === '整理周报' && !document.querySelector('.fpreview')", "switched to notes project thread")
@@ -620,6 +839,16 @@ def main():
             until("getComputedStyle(document.querySelector('.col-side')).display === 'none' && !!document.querySelector('.thread-head')", "the conversation, narrow")
             assert value("document.documentElement.scrollWidth <= innerWidth"), "nothing wider than the window"
             browser.picture(out / "narrow.png")
+            value("document.querySelector('.thread-head [title=更多操作]').click()")
+            press(".ctx-item .ctx-label", "转为协作…")
+            until("!!document.querySelector('.promote-plan')", "narrow promotion dialog")
+            for width in (320, 390, 430):
+                browser.ask("Emulation.setDeviceMetricsOverride", width=width, height=844, deviceScaleFactor=1, mobile=True)
+                until(f"innerWidth === {width}", "mobile viewport")
+                assert value("[innerWidth,document.documentElement.clientWidth,document.documentElement.scrollWidth,document.body.scrollWidth]") == [width] * 4
+                assert value("Array.from(document.querySelectorAll('.dlg,.dlg-body,.promote-plan,.team-row')).every(el=>el.scrollWidth<=el.clientWidth+1)")
+                browser.picture(out / f"promote-{width}.png")
+            press(".dlg-foot button", "取消")
             assert errors() == "[]", errors()
 
             # An empty Claude chat has an ID but no transcript until its first message.
@@ -658,6 +887,43 @@ def main():
             browser.picture(out / "empty-model-phone.png")
             value("document.getElementById('write').requestSubmit()")
             until("document.querySelector('.user:not(.going)')?.textContent.includes('手机首条消息草稿')", "first message reaches the switched chat")
+            assert errors() == "[]", errors()
+
+            # Convert a saved conversation with two real CLI protocol stand-ins. The original session edits.
+            saved_row = "Array.from(document.querySelectorAll('.proj .th-row')).find(n => n.querySelector('.th-title')?.textContent === '结算页金额多一位小数')"
+            browser.open(origin + "/console/", "!!document.querySelector('.proj .th-row')", "projects for promotion", **WIDE)
+            # The empty-chat model switches above can push the saved chat below the visible history limit.
+            value("document.querySelectorAll('.proj .th-more').forEach(b => { if (b.textContent.includes('更早的')) b.click(); })")
+            until(f"!!{saved_row}", "saved chat for promotion")
+            value(saved_row + ".click()")
+            until("document.querySelector('.head-title')?.textContent === '结算页金额多一位小数' && !!document.querySelector('.head-actions .promote-btn')", "saved chat eligible")
+            press(".head-actions .promote-btn", "转为协作")
+            until("document.querySelector('.promote-source')?.innerText.includes('恢复原对话')", "will resume saved editor")
+            press(".promote-goals button", "论文精修")
+            # Only these two tools have scripted panel responses.
+            for wanted in (False, True):
+                value("""Array.from(document.querySelectorAll('.promote-plan .team-row .chip')).filter(n =>
+                    /Claude|Codex/.test(n.innerText) === %s && n.getAttribute('aria-pressed') !== '%s'
+                ).forEach(n => n.click())""" % (json.dumps(wanted), json.dumps(wanted)))
+            assert value("document.querySelectorAll('.promote-plan .chip.on').length") == 2
+            press(".dlg-foot button", "开始会审")
+            until("!!document.querySelector('.team-body')", "original chat promoted")
+            try:
+                until("document.querySelector('.thread-head')?.textContent.includes('已完成')", "editor received both reviews")
+            except AssertionError:
+                browser.picture(out / "promotion-failed.png")
+                print(value("document.querySelector('.team-body').innerText.slice(0, 1000)"))
+                raise
+            turns = [json.loads(line) for line in prompt_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+            reviews = [p for p in turns if p['text'].startswith('【协作任务 · 独立会审')]
+            edits = [p for p in turns if p['text'].startswith('【协作任务 · 会审主笔')]
+            assert len(reviews) == 2 and {p['tool'] for p in reviews} == {'claude', 'codex'}
+            assert reviews[0]['text'] == reviews[1]['text'] and '当前论文' in reviews[0]['text'] and '回到 Claude 汇总确认' in reviews[0]['text']
+            assert '优先审查表 2' not in reviews[0]['text']
+            assert len(edits) == 1 and edits[0]['session'] == SAVED and all(p['session'] != SAVED for p in reviews)
+            assert '已核对表图' in edits[0]['text'] and '已核对原稿' in edits[0]['text']
+            assert value("((el) => el.scrollWidth <= el.clientWidth + 1)(document.querySelector('.head-main .chip'))")
+            browser.picture(out / "promoted-team.png")
             assert errors() == "[]", errors()
         finally:
             if browser:

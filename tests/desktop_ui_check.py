@@ -61,9 +61,11 @@ def main():
             def do_GET(self):
                 if self.path == '/api/session':
                     return self.reply({'signed_in': True})
-                if self.path == '/api/terminal':
+                url = urllib.parse.urlsplit(self.path)
+                if url.path == '/api/terminal':
+                    query = urllib.parse.parse_qs(url.query)
                     report()
-                    return self.reply(relay.overview())
+                    return self.reply(relay.overview(rev=int(query.get('rev', ['0'])[0])))
                 if self.path == '/favicon.ico':
                     self.send_response(204); self.end_headers(); return
                 super().do_GET()
@@ -402,7 +404,7 @@ def main():
 
             def project_page():
                 ask('Page.navigate', url='http://127.0.0.1:%d/?project=%s' % (port, urllib.parse.quote(info['workspaces'][0])))
-                until("Array.from(document.querySelectorAll('#launch button')).map(b => b.textContent).join(',') === 'Codex,Claude,agy,终端'")
+                until("Array.from(document.querySelectorAll('#launch button')).map(b => b.textContent).join(',') === 'Codex,Claude,Antigravity,终端'")
 
             def held(name):
                 value("Array.from(document.querySelectorAll('#launch button')).find(b => b.textContent === %s).dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true}))" % json.dumps(name))
@@ -415,7 +417,7 @@ def main():
             assert value("document.querySelector('#sheet .desktop-fallback')?.textContent") == '改为在手机直接新建（同步历史）'
             # Antigravity direct create & send: idempotent receipt retry on 503, then directly enters live reader.
             project_page()
-            held('agy')
+            held('Antigravity')
             until("document.querySelector('#desktop-draft') !== null")
             assert value("document.getElementById('desktop-draft').maxLength") == 8000
             assert value("document.querySelector('#sheet button.solid').textContent") == '在 Antigravity 中新建'

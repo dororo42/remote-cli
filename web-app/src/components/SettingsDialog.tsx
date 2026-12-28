@@ -1,13 +1,20 @@
 import { useEffect, useState } from 'preact/hooks';
-import { fetchRoutesInfo, postDesktopMessage, terminalOp } from '../runtime/api';
-import { toolBadgeStyle, toolLabel, toolMeta, type DeviceInfo, type RouteEntry } from '../runtime/types';
+import { API_BASE, setLimitAuto, setToolMode, fetchRoutesInfo, postDesktopMessage, terminalOp } from '../runtime/api';
+import { chatOutbox } from '../runtime/chatOutbox';
+import { getMarkdownCacheStats } from '../runtime/markdown';
+import { formatQuotaBilling, primaryQuotaWindows, quotaWindowName, remainingLabel, summarizeToolQuota } from '../runtime/quota';
+import { getConsoleRpcHub } from '../runtime/rpcTransport';
+import { formatRelativeTime } from '../runtime/time';
+import { toolPolicy, type ToolMode, toolBadgeStyle, toolLabel, toolMeta, type DeviceInfo, type RouteEntry } from '../runtime/types';
 import { Dialog } from './Dialog';
 
 interface Props {
   device: DeviceInfo | null;
   skin: string;
+  syncHealth?: { lastSyncAt: number; reconnectCount: number; lastError: string };
   onSkin: (skin: string) => void;
   onToast?: (text: string, bad?: boolean) => void;
+  onRefresh: () => void;
   onClose: () => void;
 }
 
@@ -23,26 +30,47 @@ const SKINS: Array<{ id: string; label: string; side: string; main: string; ink:
   { id: 'pixel', label: '像素山谷', side: '#f6eedc', main: '#fffaf0', ink: '#136c70' },
 ];
 
-// as the phone names them (web/me.js)
-const WINDOWS: Record<string, string> = { five_hour: '5 小时', seven_day: '本周' };
-function windowName(name: string): string {
-  if (WINDOWS[name]) return WINDOWS[name];
-  if (/_five_hour$/.test(name)) return '5 小时';
-  if (/_seven_day$/.test(name)) return '本周';
-  const minutes = /^(\d+)m$/.exec(name);
-  if (minutes) return Number(minutes[1]) >= 1440 ? `${Math.round(Number(minutes[1]) / 1440)} 天` : `${Math.round(Number(minutes[1]) / 60)} 小时`;
-  return name;
-}
-
 const ROUTE: Record<string, string> = { lan: '局域网', tailscale: 'Tailscale', tunnel: '公网隧道', own: '自有中转', public: '公共中转' };
 
-export function SettingsDialog({ device, skin, onSkin, onToast, onClose }: Props) {
+function ToolModeSelect({ name, mode, onToast, onRefresh }: Pick<Props, 'onToast' | 'onRefresh'> & { name: string; mode: ToolMode }) {
+  const [choice, setChoice] = useState<ToolMode | null>(null);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!saving && choice === mode) setChoice(null);
+  }, [mode, choice, saving]);
+  return <select value={choice ?? mode} disabled={saving} aria-label={`${toolLabel(name)}使用方式`} onChange={async (event) => {
+    const next = event.currentTarget.value as ToolMode;
+    setChoice(next);
+    setSaving(true);
+    try {
+      await setToolMode(name, next);
+      onRefresh();
+    } catch {
+      setChoice(null);
+      onToast?.('设置未保存，请检查连接并更新电脑端和中转', true);
+    } finally {
+      setSaving(false);
+    }
+  }}>
+    {Object.entries(toolPolicy.modes).map(([key, text]) => <option value={key}>{text}</option>)}
+  </select>;
+}
+
+export function SettingsDialog({ device, skin, syncHealth, onSkin, onToast, onRefresh, onClose }: Props) {
   const [routes, setRoutes] = useState<RouteEntry[]>(device?.routes || []);
   const [loadingRoutes, setLoadingRoutes] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState('');
   const [updating, setUpdating] = useState(false);
+  const [auto, setAuto] = useState<boolean | null>(null);
+  useEffect(() => setAuto(null), [device?.limit_auto, device?.environment_id]);
+  const [, setDiagTick] = useState(0);
   const desktop = typeof (window as any).chrome?.webview?.postMessage === 'function';
   const canRemoteUpdate = Boolean(device?.features?.includes('update'));
+  const rpcDiag = getConsoleRpcHub(API_BASE).getDiagnostics();
+  const mdStats = getMarkdownCacheStats();
+  const mdTotal = mdStats.hits + mdStats.misses;
+  const mdHitRate = mdTotal > 0 ? `${Math.round((mdStats.hits / mdTotal) * 100)}%` : '—';
+  const outboxCount = chatOutbox.items.length;
 
   const reloadRoutes = () => {
     setLoadingRoutes(true);
@@ -85,7 +113,8 @@ export function SettingsDialog({ device, skin, onSkin, onToast, onClose }: Props
     }
   };
 
-  const quotas = (device?.quotas || []).filter((q) => q.windows?.length);
+  const quotas = (device?.quotas || []).filter((q) => q.windows?.length || q.billing || q.why);
+  const policy = device?.tool_policy || {};
 
   return (
     <Dialog title="设置" wide onClose={onClose}>
@@ -167,17 +196,38 @@ export function SettingsDialog({ device, skin, onSkin, onToast, onClose }: Props
       </section>
 
       <section class="set-sec">
-        <h3>AI 工具</h3>
-        <div class="chips">
-          {(device?.tools || []).map((t) => (
-            <span key={t} class="chip">
-              <span class="tool-mark tiny" style={toolBadgeStyle(t)}>
-                {toolMeta(t).mono}
+        <h3>{Object.keys(policy).length ? 'AI 工具使用方式' : 'AI 工具'}</h3>
+        {Object.keys(policy).length ? (
+          <div class="settings-tool-policy">
+            {device?.features?.includes('limit-handover') && <label class="kv">
+              <span>额度用尽自动转交</span>
+              <input type="checkbox" aria-label="额度用尽自动转交" checked={auto ?? !!device.limit_auto}
+                onChange={async e => {
+                  const value = e.currentTarget.checked;
+                  setAuto(value);
+                  try { await setLimitAuto(value); onRefresh(); }
+                  catch { setAuto(null); onToast?.('设置未保存，请检查连接并更新电脑端和中转', true); }
+                }} />
+            </label>}
+            {Object.entries(policy).map(([name, value]) => {
+              return <div class="kv" key={name}>
+                <span>{toolLabel(name)} · {toolPolicy.states[value.state]}</span>
+                <ToolModeSelect name={name} mode={value.mode} onRefresh={onRefresh} onToast={onToast} />
+              </div>;
+            })}
+          </div>
+        ) : (
+          <div class="chips">
+            {(device?.tools || []).map((t) => (
+              <span key={t} class="chip">
+                <span class="tool-mark tiny" style={toolBadgeStyle(t)}>
+                  {toolMeta(t).mono}
+                </span>
+                {toolLabel(t)}
               </span>
-              {toolLabel(t)}
-            </span>
-          ))}
-        </div>
+            ))}
+          </div>
+        )}
         {desktop && (
           <div class="row-btns">
             <button type="button" class="btn quiet small" onClick={() => postDesktopMessage('open-installer')}>
@@ -189,25 +239,80 @@ export function SettingsDialog({ device, skin, onSkin, onToast, onClose }: Props
 
       {quotas.length > 0 && (
         <section class="set-sec">
-          <h3>额度</h3>
-          {quotas.map((q) =>
-            (q.windows.some((w) => !w.group) ? q.windows.filter((w) => !w.group) : q.windows).map((w) => {
-              const used = Math.min(100, Math.max(0, w.used));
-              return (
-                <div key={`${q.tool}:${w.name}`} class="quota">
-                  <span class="quota-name">
-                    {w.group || toolLabel(q.tool)} · {windowName(w.name)}
-                  </span>
-                  <span class={`quota-bar${used >= 80 ? ' high' : used > 50 ? ' elevated' : ''}`}>
-                    <span style={{ width: `${used}%` }} />
-                  </span>
-                  <span class="quota-n">已用 {Number(used.toFixed(1))}%</span>
-                </div>
-              );
-            }),
-          )}
+          <h3>额度与重置</h3>
+          {quotas.map((q) => {
+            const windows = primaryQuotaWindows(q);
+            const billingText = formatQuotaBilling(q.billing);
+            return (
+              <div key={q.tool} class="quota-group">
+                {windows.map((w) => {
+                  const summary = summarizeToolQuota({ ...q, windows: [w] });
+                  if (!summary) return null;
+                  const { used, remaining, awaitingReset, resetText, shortReset } = summary;
+                  return (
+                    <div key={`${q.tool}:${w.name}`} class="quota">
+                      <span class="quota-name">
+                        <span>{w.group || toolLabel(q.tool)} · {quotaWindowName(w.name)}</span>
+                        {resetText && <span class="quota-reset">{resetText}</span>}
+                      </span>
+                      {awaitingReset ? <span class="quota-n quota-sample">{shortReset}</span> : <>
+                        <span class={`quota-bar${used >= 80 ? ' high' : used > 50 ? ' elevated' : ''}`}>
+                          <span style={{ width: `${used}%` }} />
+                        </span>
+                        <span class="quota-n">{remaining > 0 && remaining < 1
+                          ? `剩余${remainingLabel(remaining)}` : `已用 ${Number(used.toFixed(1))}%`}</span>
+                      </>}
+                    </div>
+                  );
+                })}
+                {(billingText || (windows.length === 0 && q.why)) && (
+                  <div class="quota-extra">
+                    <span>{toolLabel(q.tool)}</span>
+                    <span class="muted small">{billingText || '额度未知'}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </section>
       )}
+
+      <section class="set-sec">
+        <div class="set-sec-head">
+          <h3>运行诊断</h3>
+          <button
+            type="button"
+            class="link-btn"
+            onClick={() => {
+              getConsoleRpcHub(API_BASE).kickReconnect();
+              (window as any).RemoteAiConsoleRefresh?.();
+              setDiagTick((n) => n + 1);
+              onToast?.('已触发同步与通道重连检查');
+            }}
+          >
+            重新同步
+          </button>
+        </div>
+        <div class="diag-grid">
+          <div class="diag-cell">
+            <span>实时通道</span>
+            <strong>{rpcDiag.mode === 'ws-rpc-v2' ? 'WS RPC v2' : 'HTTP 回退'}</strong>
+          </div>
+          <div class="diag-cell">
+            <span>最近同步</span>
+            <strong>{syncHealth?.lastSyncAt ? formatRelativeTime(syncHealth.lastSyncAt) : '—'}</strong>
+          </div>
+          <div class="diag-cell">
+            <span>重连 / 回退</span>
+            <strong>{(syncHealth?.reconnectCount || 0)} / {rpcDiag.fallbackCount} 次</strong>
+          </div>
+          <div class="diag-cell">
+            <span>待发 / 缓存</span>
+            <strong>{outboxCount} 条 · {mdHitRate}</strong>
+          </div>
+        </div>
+        {syncHealth?.lastError && <p class="muted small">最近连接提示：{syncHealth.lastError}</p>}
+      </section>
     </Dialog>
   );
 }

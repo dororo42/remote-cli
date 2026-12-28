@@ -7,7 +7,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   // The plain terminal is called what the computer calls it: PowerShell on Windows, the person's shell elsewhere.
-  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', opencode: 'OpenCode', qoder: 'Qoder', cline: 'Cline', pi: 'Pi', omp: 'OMP', shell: '终端' };
+  const TOOLS = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity CLI', gemini: 'Gemini CLI', opencode: 'OpenCode', cursor: 'Cursor', kiro: 'Kiro CLI', copilot: 'GitHub Copilot', qoder: 'Qoder', cline: 'Cline', pi: 'Pi', omp: 'OMP', shell: '终端' };
   const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('');
   const native = window.RemoteCliNative || null;
   // The look belongs to the app, not to one computer: inside the app it is kept there, so every computer's pages
@@ -53,6 +53,10 @@
     chev: svg('<path d="M9 6l6 6-6 6"/>', 18), stop: svg('<rect x="6" y="6" width="12" height="12" rx="3.2" fill="currentColor" stroke="none"/>', 18), plus: svg('<path d="M12 5v14M5 12h14"/>', 20),
     folder: svg('<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>'),
     claude: svg('<path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6L6 18"/>'), codex: svg('<path d="M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9z"/><path d="M9 10l-2 2 2 2M15 10l2 2-2 2"/>'),
+    gemini: svg('<path d="M12 2Q12 12 22 12Q12 12 12 22Q12 12 2 12Q12 12 12 2Z"/>'),
+    cursor: svg('<path d="M5 3l15 11-7 1-4 6z"/>'),
+    kiro: svg('<path d="M6 4v16M18 4l-9 8 9 8"/>'),
+    copilot: svg('<rect x="3" y="6" width="18" height="12" rx="5"/><path d="M9 11v2m6-2v2M12 6V3"/>'),
     opencode: svg('<circle cx="12" cy="12" r="8.5"/><path d="M12 8.5v7M8.5 12h7"/>'),
     qoder: svg('<path d="M4 18L12 5l8 13M8.5 14h7"/>'), cline: svg('<path d="M5 5h14v14H5zM9 9.5h6M9 13h4"/>'),
     pi: svg('<circle cx="12" cy="12" r="8.5"/><path d="M9 9.5c0 3 6 0 6 3s-6 0-6 3"/>'),
@@ -751,7 +755,8 @@
           let current = now(), way = stopAttempt ? stopAttempt.transport : wayOf(current, 'stop');
           // A just-started turn may not yet be present in the overview. Refresh before deciding it cannot stop.
           if (!stopAttempt && (!way || (needsTurnForStop(way) && !current.turn))) {
-            await refresh();
+            // A matching revision only returns an unchanged marker, not the missing turn ID.
+            await refresh(true);
             current = now(); way = wayOf(current, 'stop');
           }
           if (!way) {
@@ -1135,7 +1140,7 @@
             .map(c => el('button', { type: 'button', className: 'choice', onclick: () => finish({ path: c.path, name: '' }) },
               el('span', null, c.name, el('small', { textContent: (c.kinds || []).concat(c.path).join(' · ') })))));
         };
-        if (offered.length > FEW) form.append(el('input', { type: 'search', className: 'find', placeholder: '搜索文件夹', ariaLabel: '搜索电脑上有对话的文件夹', autocapitalize: 'off', spellcheck: false, oninput: event => show(event.target.value) }));
+        if (offered.length > FEW) form.append(el('input', { type: 'search', className: 'find', placeholder: '搜索文件夹', ariaLabel: '搜索电脑上有对话的文件夹', autocomplete: 'off', autocapitalize: 'off', spellcheck: false, oninput: event => show(event.target.value) }));
         form.append(list);
         show('');
       }
@@ -1202,7 +1207,7 @@
     if (c.state === 'failed') return ['failed', '没有开始'];
     return ['ended', c.state || '已结束'];
   };
-  function things() {
+  function things(children = []) {
     const sessions = data.sessions || [], saved = {};
     sessions.forEach(s => { saved[s.tool + ':' + s.id] = s; });
     const rawCards = Array.isArray(data.device && data.device.team_cards) ? data.device.team_cards : [];
@@ -1223,23 +1228,45 @@
       }
     });
     const out = [];
-    const terminalIds = new Set((data.terminals || []).map(t => t.id));
-    (data.terminals || []).forEach(t => {
+    const seenLogical = new Set();
+    const logicalOf = (tool, session, threadId, fallbackId) => {
+      if (threadId) return String(threadId).toLowerCase();
+      if (session) return String(tool || '') + ':' + String(session).toLowerCase();
+      return fallbackId ? 't:' + fallbackId : '';
+    };
+    const orderedTerms = (data.terminals || []).slice().sort((a, b) => Number(running(b)) - Number(running(a)) || (b.created || 0) - (a.created || 0));
+    orderedTerms.forEach(t => {
       const s = t.session ? saved[t.tool + ':' + t.session] || null : null;
       const belongs = (t.team && teamIds.has(t.team)) || (s && s.team && teamIds.has(s.team));
       if (belongs) return;
-      // a task another conversation gave out is found in that conversation's card, unless it waits for the user
-      if (t.parent && terminalIds.has(t.parent) && phaseOf(t) !== 'confirm') return;
+      const threadId = t.thread_id || (s && s.thread_id) || '';
+      const lkey = logicalOf(t.tool, t.session, threadId, t.id);
+      const skey = t.session ? (t.tool + ':' + String(t.session).toLowerCase()) : '';
+      // Keep only the active/newest terminal for the same logical conversation (model switch / AI handover).
+      if ((lkey && seenLogical.has(lkey)) || (skey && seenLogical.has(skey))) return;
       const phase = phaseOf(t), live = running(t), tool = isAgyShell(t) ? 'agy' : t.tool;
+      const chain = (Array.isArray(t.chain) && t.chain.length ? t.chain : (s && Array.isArray(s.chain) ? s.chain : []));
+      const twice = !live && !!s;
+      if (!twice) {
+        if (lkey) seenLogical.add(lkey);
+        if (skey) seenLogical.add(skey);
+      }
       // an ended terminal whose conversation is listed is found there, to be gone on with: it is not listed twice
       out.push({ t, s, tool, title: t.title, place: t.dir || base(t.folder), project: t.dir, apart: !t.dir, live, phase, rank: PHASE[phase][1], at: t.phase_at || t.created,
-        source: t.form === 'chat' ? 'app' : 'term', pinned: !!(s && s.pinned), hidden: false, state: live ? 'active' : 'ended', twice: !live && !!s && !s.terminal });
+        source: t.form === 'chat' ? 'app' : 'term', pinned: !!(s && s.pinned), hidden: false, state: live ? 'active' : 'ended',
+        threadId, chain, twice });
     });
     sessions.filter(s => !s.terminal).forEach(s => {
       if (s.team && teamIds.has(s.team)) return;
+      const lkey = logicalOf(s.tool, s.id, s.thread_id, '');
+      const skey = s.tool + ':' + String(s.id || '').toLowerCase();
+      if ((lkey && seenLogical.has(lkey)) || seenLogical.has(skey)) return;
+      if (lkey) seenLogical.add(lkey);
+      seenLogical.add(skey);
       const phase = !s.live || s.now === false ? '' : reachPhase(s) || (sessionHost(s) === 'cli' ? (s.status === 'busy' ? 'busy' : s.status === 'confirm' ? 'confirm' : s.status === 'waiting' ? 'waiting' : 'idle') : '');
       out.push({ s, tool: s.tool, title: s.title, place: s.dir || base(s.folder), project: s.dir, apart: !s.dir, live: !!s.live, phase, rank: phase ? PHASE[phase][1] : 6, at: s.updated,
-        source: sourceOf(s), pinned: !!s.pinned, hidden: !!s.hidden && !s.live, state: sessionActivity(s) });
+        source: sourceOf(s), pinned: !!s.pinned, hidden: !!s.hidden && !s.live, state: sessionActivity(s),
+        threadId: s.thread_id || '', chain: Array.isArray(s.chain) ? s.chain : [] });
     });
     teamCards.forEach(c => {
       const rosterTools = Array.isArray(c.roster) ? c.roster.filter(r => r && r.tool).map(r => r.tool) : [];
@@ -1263,10 +1290,30 @@
       x.originalTitle = x.organize?.original_title || x.s.title || x.title;
       if (x.organize?.title) x.title = x.organize.title;
     }
-    return out;
+    const owners = new Map(), main = [];
+    for (const x of out) {
+      x.child = x.t?.child || x.s?.child || (x.t?.parent || x.t?.task || x.s?.kind === '子任务' ? {} : null);
+      if (x.child) {
+        if (!x.twice) children.push(x);
+      } else {
+        main.push(x);
+        if (x.t) owners.set(x.t.id, x);
+        if (!x.twice && (x.s || x.t?.session)) owners.set(x.tool + ':' + (x.s?.id || x.t.session), x);
+      }
+    }
+    for (const x of children) {
+      const parent = owners.get(x.child.parent_tool + ':' + x.child.parent_session) || owners.get(x.t?.parent);
+      if (!parent || parent.twice || parent.hidden) continue;
+      x.belongs = parent.title;
+      if (needsYou(x)) {
+        parent.confirmChild = x;
+        parent.rank = PHASE.confirm[1];
+      } else if (working(x) || (x.live && x.child.state === 'running')) parent.workers = (parent.workers || 0) + 1;
+    }
+    return main;
   }
-  const needsYou = x => x.live && x.phase === 'confirm';
-  const working = x => x.live && (x.phase === 'busy' || x.phase === 'starting');
+  const needsYou = x => !!x.confirmChild || x.live && x.phase === 'confirm';
+  const working = x => !needsYou(x) && (!!x.workers || x.live && (x.phase === 'busy' || x.phase === 'starting'));
   const byRank = (a, b) => a.rank - b.rank || b.at - a.at, byTime = (a, b) => b.at - a.at;
   const byOpen = (a, b) => (b.pinned - a.pinned) || byRank(a, b);
   const byOpened = (a, b) => (b.pinned - a.pinned) || (Number(!!a.t) - Number(!!b.t)) || byTime(a, b);
@@ -1290,7 +1337,7 @@
       const rosterModels = Array.isArray(c.roster) ? c.roster.map(r => [r && r.model, r && r.effort].filter(Boolean).join('\n')).filter(Boolean).join('\n') : '';
       return [x.title, x.place, '协作任务', TEAM_MODES[c.mode] || c.mode || '', c.auto_roster ? '自动组队' : '', label, c.note || '', x.teamConfirmText || '', (x.teamTools || []).map(t => TOOLS[t] || t).join('\n'), models, rosterModels, SOURCE.app].join('\n').toLowerCase();
     }
-    return [x.title, x.originalTitle, x.organize?.summary, ...(x.organize?.tags || []), x.place, TOOLS[x.tool], SOURCE[x.source] || '', x.t && x.live ? (x.t.form === 'chat' ? PHONE_CHAT : PHONE) : '', x.s && x.s.origin || '', x.s && x.s.kind || '', x.apart ? '未加入项目' : '', x.pinned ? '置顶' : '', x.hidden ? '已隐藏' : ''].join('\n').toLowerCase();
+    return [x.title, x.originalTitle, x.child?.said, x.child?.title, x.belongs, x.organize?.summary, ...(x.organize?.tags || []), x.place, TOOLS[x.tool], SOURCE[x.source] || '', x.t && x.live ? (x.t.form === 'chat' ? PHONE_CHAT : PHONE) : '', x.s && x.s.origin || '', x.s && x.s.kind || '', x.apart ? '未加入项目' : '', x.pinned ? '置顶' : '', x.hidden ? '已隐藏' : ''].join('\n').toLowerCase();
   };
   // what a card shows: it is built again when any of this changes
   const signed = x => x.team ? ['team', x.team.id, x.team.state, x.team.phase, !!x.team.last, x.team.goal, x.team.dir, x.team.note, x.team.updated, x.teamConfirm, x.teamConfirmText, x.teamTools, x.team.models || null, x.team.roster || null, !!x.team.auto_roster, x.team.awaited || null]
@@ -1306,7 +1353,7 @@
   const passTasks = x => pass(x) && (!filter.follow || !!x.organize?.follow_up);
   const taskWords = () => $('query').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matchesTask = (x, asked) => asked.every(word => wordsOf(x).includes(word));
-  const listKey = x => x.team ? 'team:' + x.team.id : (x.s ? 'session:' + x.s.tool + ':' + x.s.id : 'terminal:' + x.t.id);
+  const listKey = x => x.team ? 'team:' + x.team.id : (x.threadId ? 'thread:' + x.threadId : (x.s ? 'session:' + x.s.tool + ':' + x.s.id : 'terminal:' + x.t.id));
   const storedPosition = key => 'rcli-list:' + location.pathname + ':' + key;
   function saveListPosition() {
     const key = history.state?.listKey || newId();
@@ -1494,8 +1541,23 @@
   function pill(kind, text) { return el('span', { className: 'pill ' + kind, textContent: text }); }
   const named = x => el('b', null, x.pinned ? el('i', { className: 'pin', html: ICON.pin }) : '', x.title);
   // where it is: its project, or the folder a conversation is open in when that is no project
+  const SHORT_AI = { claude: 'Claude', codex: 'Codex', agy: 'Agy', gemini: 'Gemini', opencode: 'OpenCode', cursor: 'Cursor', cline: 'Cline', kiro: 'Kiro', copilot: 'Copilot', pi: 'Pi', omp: 'OMP' };
+  function chainLabel(chain) {
+    if (!Array.isArray(chain) || chain.length < 2) return '';
+    const steps = [];
+    for (const item of chain) {
+      if (!item || !item.tool) continue;
+      const base = SHORT_AI[item.tool] || item.tool;
+      const text = item.model ? base + '(' + item.model + ')' : base;
+      if (steps[steps.length - 1] !== text) steps.push(text);
+    }
+    if (steps.length < 2) return '';
+    return steps.length <= 3 ? steps.join(' → ') : steps[0] + ' → … → ' + steps[steps.length - 1];
+  }
   function placed(meta, x) {
     if (x.organize?.follow_up) meta.append(pill('waiting', '待跟进'));
+    const chainText = chainLabel(x.chain);
+    if (chainText) meta.append(el('span', { className: 'chip', textContent: chainText, title: '同对话切换链：' + chainText }));
     if (!x.place) return;
     meta.append(el('span', { className: 'chip' + (x.apart ? ' apart' : ''), textContent: x.place, title: x.place, ariaLabel: (x.apart ? '文件夹：' : '项目：') + x.place }));
     if (x.apart) meta.append(el('span', { textContent: '未加入项目' }));
@@ -1504,6 +1566,12 @@
     const made = x.team ? teamCard(x) : x.t ? terminalCard(x) : sessionCard(x);
     made.dataset.listKey = listKey(x);
     if (x.team) return made;
+    const detail = x.child ? (x.belongs ? '属于：' + x.belongs : '历史子任务') : x.confirmChild ? '子任务等待确认' : x.workers ? x.workers + ' 个子任务进行中' : '';
+    if (detail) made.querySelector('.open .text')?.append(el('span', { className: 'task-owner', textContent: detail }));
+    if (x.confirmChild) {
+      const c = x.confirmChild;
+      made.querySelector('.open').onclick = () => c.t ? open(c.t.id, c.t.form) : takeOver(c.s);
+    }
     const summary = x.organize?.summary;
     const query = taskWords();
     const matched = x.organize?.tags?.filter(tag => query.some(word => tag.toLowerCase().includes(word))) || [];
@@ -1618,7 +1686,7 @@
   }
   function toggleProjectFold(key) { projectFolds[key] = !projectFolds[key]; applyProjectFold(key); }
   // one list of things: its cards, and what they are known by
-  const show = (list, shown, more) => fill(list, shown.map(card), JSON.stringify([shown.map(signed), more, data.device.features, usable()]));
+  const show = (list, shown, more) => fill(list, shown.map(card), JSON.stringify([shown.map(x => [signed(x), x.belongs, x.workers, x.confirmChild?.t?.id, x.confirmChild?.s?.id]), more, data.device.features, usable()]));
   const stamp = minutes => Math.floor(Date.now() / (minutes * 60000));
   function peeks() {
     const said = {};
@@ -1639,7 +1707,7 @@
     if (!ready) offline.replaceChildren(el('b', { textContent: device.online ? '电脑端暂停了手机访问' : '电脑离线' }),
       el('span', { textContent: device.online ? '在电脑上的 Remote AI“设置”里打开“允许手机访问”。' : '请确认电脑已开机且 Remote AI 正在运行。使用公网隧道时，退出程序或重启电脑后地址会变更，需要重新扫码。' }));
     if (project && !names.includes(project)) { project = ''; }
-    const everything = things(), mine = everything.filter(x => x.live), lists = tab === 'tasks' || tab === 'projects';
+    const children = [], everything = things(children), mine = everything.filter(x => !x.twice && (x.live || needsYou(x) || working(x))), lists = tab === 'tasks' || tab === 'projects';
     $('overview').hidden = !!project || !lists; $('project').hidden = !project;
     $('together').hidden = tab !== 'together'; $('me').hidden = tab !== 'me';
     $('home').dataset.tab = tab;
@@ -1653,8 +1721,9 @@
     $('organize').disabled = !ready;
     document.querySelectorAll('#tabs button').forEach(button => { if (button.dataset.tab === tab) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
     // conversations open on the computer are counted with the terminals, by how they stand
-    const stands = (list, ...phases) => list.filter(x => x.live && phases.includes(x.phase)).length;
-    const waiting = stands(everything, 'confirm'), busy = everything.filter(working).length, opened = everything.filter(x => x.live && !needsYou(x) && !working(x)).length;
+    const visible = everything.filter(x => !x.twice && passTasks(x));
+    const waiting = visible.filter(needsYou).length, busy = visible.filter(working).length;
+    const opened = visible.filter(x => x.live && !needsYou(x) && !working(x) && (x.team || !['waiting', 'done'].includes(x.phase))).length;
     // (inside the app, which lists several computers, the line says first which one this is)
     $('device-text').textContent = (computerName ? computerName + ' · ' : '') + (!ready ? (device.online ? '已暂停访问' : '电脑离线')
       : '电脑在线');
@@ -1678,28 +1747,28 @@
     if (!project) {
       const tasks = tab === 'tasks', all = everything.filter(tasks ? passTasks : pass), asked = taskWords();
       const searching = asked.length > 0 || tasks && filter.follow, tick = [stamp(1), ready];
-      $('find').hidden = tasks ? !everything.length : names.length < 2;
+      $('find').hidden = tasks ? !everything.length && !children.length : names.length < 2;
       $('query').placeholder = tasks && pageHost.has('organize') ? '搜索标题、主题或项目' : tasks ? '搜索对话、终端和项目' : '搜索项目';
       drawFilters(everything);
       $('results').hidden = !searching || !tasks; $('sections').hidden = searching || !tasks;
-      $('tasks-empty').hidden = everything.length > 0; $('first-task').hidden = !ready;
+      $('tasks-empty').hidden = everything.length + children.length > 0; $('first-task').hidden = !ready;
       if (!tasks) { /* the projects only */ } else if (searching) {
         // everything is looked through, what is hidden too; what is open comes first
         const titleMatch = x => asked.every(word => [x.title, x.originalTitle].join('\n').toLowerCase().includes(word));
-        const found = all.filter(x => !x.twice && matchesTask(x, asked)).sort((a, b) => (titleMatch(b) - titleMatch(a)) || (b.live - a.live) || (b.pinned - a.pinned) || (a.live ? byRank(a, b) : byTime(a, b)));
+        const found = all.concat(children.filter(passTasks)).filter(x => !x.twice && matchesTask(x, asked)).sort((a, b) => (titleMatch(b) - titleMatch(a)) || (b.live - a.live) || (b.pinned - a.pinned) || (a.live ? byRank(a, b) : byTime(a, b)));
         $('results').querySelector('h2').textContent = !asked.length && filter.follow ? '待跟进' : '搜索结果';
         show($('results-list'), found.slice(0, resultsShown), tick.concat(asked));
         $('results-summary').textContent = found.length ? found.length + ' 个' : '没有找到';
         $('more-results').hidden = found.length <= resultsShown;
       } else {
         const listed = all.filter(x => !x.twice), needs = listed.filter(needsYou).sort(byOpen);
-        const replies = listed.filter(x => x.live && x.phase === 'waiting' && !x.team).sort(byOpen);
-        const unseen = listed.filter(x => x.live && x.phase === 'done' && !x.team).sort(byOpen);
+        const replies = listed.filter(x => !needsYou(x) && !working(x) && x.live && x.phase === 'waiting' && !x.team).sort(byOpen);
+        const unseen = listed.filter(x => !needsYou(x) && !working(x) && x.live && x.phase === 'done' && !x.team).sort(byOpen);
         const rest = listed.filter(x => !needsYou(x) && !replies.includes(x) && !unseen.includes(x));
-        const pinned = rest.filter(x => x.pinned && !x.live).sort(byTime), free = rest.filter(x => !x.pinned || x.live);
+        const pinned = rest.filter(x => x.pinned && !x.live && !working(x)).sort(byTime), free = rest.filter(x => !x.pinned || x.live || working(x));
         const active = free.filter(working).sort(byOpen);
         const opened = free.filter(x => x.live && !working(x)).sort(byOpened);
-        const recent = free.filter(x => !x.live && ((x.state === 'history' && !x.hidden) || x.state === 'ended'))
+        const recent = free.filter(x => !x.live && !working(x) && ((x.state === 'history' && !x.hidden) || x.state === 'ended'))
           .sort((a, b) => (Number(!!b.organize?.follow_up) - Number(!!a.organize?.follow_up)) || byTime(a, b));
         $('needs').hidden = !needs.length;
         show($('needs-list'), needs, tick);
@@ -1721,6 +1790,10 @@
         $('opened').hidden = !opened.length;
         show($('opened-list'), opened, tick);
         $('opened-summary').textContent = opened.length + ' 个 · 等待输入或已闲置';
+        const orphans = children.filter(x => !x.belongs && !x.hidden && passTasks(x)).sort(byRank);
+        $('orphan-tasks').hidden = !orphans.length;
+        $('orphan-label').textContent = '历史子任务（' + orphans.length + '）' + (orphans.some(needsYou) ? ' · 有待确认' : '');
+        show($('orphan-list'), orphans, tick);
         $('recent').hidden = !recent.length;
         show($('recent-list'), recent.slice(0, recentShown), [stamp(5), ready]);
         $('recent-summary').textContent = recent.length + ' 个';
@@ -1740,8 +1813,8 @@
         const source = Object.keys(SOURCE).filter(key => uses.has(key)).map(key => SOURCE[key]).join(' · ');
         const need = own.filter(needsYou).length, work = own.filter(working).length, opened = own.length - need - work;
         const meta = el('span', { className: 'meta' });
-        if (need) { const c = el('span', { className: 'count', textContent: need + ' 个等你确认' }); c.prepend(el('i')); c.style.setProperty('--c', 'var(--bad)'); c.style.color = 'var(--bad)'; meta.append(c); }
-        if (work) { const c = el('span', { className: 'count', textContent: work + ' 个正在运行' }); c.prepend(el('i')); c.style.setProperty('--c', 'var(--busy)'); c.style.color = 'var(--busy)'; meta.append(c); }
+        if (need) { const c = el('span', { className: 'count count-confirm', textContent: need + ' 个等你确认' }); c.prepend(el('i')); c.style.setProperty('--c', 'var(--bad)'); c.style.color = 'var(--bad)'; meta.append(c); }
+        if (work) { const c = el('span', { className: 'count count-busy', textContent: work + ' 个正在运行' }); c.prepend(el('i')); c.style.setProperty('--c', 'var(--busy-dot, var(--busy))'); c.style.color = 'var(--busy-ink, var(--busy))'; meta.append(c); }
         if (opened) meta.append(el('span', { textContent: opened + ' 个已打开' }));
         meta.append(el('span', { textContent: (source ? source + ' · ' : '') + (count ? count + ' 段对话' : '还没有对话') }));
         const folderTone = need ? ' confirm' : work ? ' busy' : opened ? ' active' : '';
@@ -1777,7 +1850,7 @@
     applyProjectFold('live');
     show($('p-live').querySelector('ul'), open2, tick);
     // what was pinned comes first; what was hidden is left out until it is asked for
-    const saved = here.filter(x => !x.live && x.state === 'history').sort((a, b) => (b.pinned - a.pinned) || byTime(a, b)), put = saved.filter(x => x.hidden).length;
+    const saved = here.filter(x => !x.live && !working(x) && !needsYou(x) && x.state === 'history').sort((a, b) => (b.pinned - a.pinned) || byTime(a, b)), put = saved.filter(x => x.hidden).length;
     const all = saved.filter(x => hiddenShown || !x.hidden), wanted = $('search').value.trim().toLowerCase();
     const found = wanted ? all.filter(x => matchesTask(x, wanted.split(/\s+/))) : all;
     $('p-history').hidden = !saved.length;
@@ -1855,18 +1928,43 @@
     head.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggleProjectFold(key); } });
   });
 
-  async function refresh() {
+  let lastRev = 0, refreshFailures = 0, lastDrawAt = 0;
+  function hasBusyRunning(snapshot) {
+    return !!(snapshot && (snapshot.terminals || []).some(t => running(t) && (phaseOf(t) === 'busy' || t.status === 'busy')));
+  }
+  async function refresh(force) {
     clearTimeout(timer);
     const first = !data;
     try {
       const asked = early; early = null;
-      data = (asked && await asked) || await api('api/terminal');
-      if (data.device.shell) TOOLS.shell = data.device.shell;
-      if (first && views[tab] && views[tab].open) views[tab].open();
-      const returnList = first ? startParams.get('backList') || history.state?.listKey : '';
-      if (!returnList || !restoreListPosition(returnList)) draw();
-      peeks();
-      if (window.RemoteTeams && window.RemoteTeams.sync) window.RemoteTeams.sync();
+      const useRev = !force && !asked && data && lastRev > 0 && !hasBusyRunning(data);
+      const reply = (asked && await asked) || await api(useRev ? 'api/terminal?rev=' + lastRev : 'api/terminal');
+      refreshFailures = 0;
+      if (reply && reply.unchanged) {
+        const nextOnline = !!reply.online;
+        const now = Date.now();
+        if (data && data.device && data.device.online !== nextOnline) {
+          data.device.online = nextOnline;
+          lastDrawAt = now;
+          draw();
+        } else if (views[tab] && views[tab].draw && now - lastDrawAt >= 15000) {
+          lastDrawAt = now;
+          views[tab].draw();
+        } else if (now - lastDrawAt >= 60000) {
+          lastDrawAt = now;
+          draw();
+        }
+      } else {
+        data = reply;
+        lastRev = Number(data && data.rev) || 0;
+        if (data.device.shell) TOOLS.shell = data.device.shell;
+        if (first && views[tab] && views[tab].open) views[tab].open();
+        const returnList = first ? startParams.get('backList') || history.state?.listKey : '';
+        lastDrawAt = Date.now();
+        if (!returnList || !restoreListPosition(returnList)) draw();
+        peeks();
+        if (window.RemoteTeams && window.RemoteTeams.sync) window.RemoteTeams.sync();
+      }
       if (wantedTeam && tab !== 'together') {
         const id = wantedTeam;
         wantedTeam = '';
@@ -1904,15 +2002,22 @@
         sheet.result.then(() => leave(false));
       }
     }
-    catch (error) { if (!$('home').hidden) { $('device-text').textContent = error.message; $('dot').className = 'off'; } }
-    if (!$('home').hidden) timer = setTimeout(refresh, document.hidden ? 15000 : 2500);
+    catch (error) {
+      refreshFailures = Math.min(refreshFailures + 1, 3);
+      if (!$('home').hidden) { $('device-text').textContent = error.message; $('dot').className = 'off'; }
+    }
+    if (!$('home').hidden) {
+      const delay = document.hidden ? 15000 : Math.min(15000, 2500 * Math.pow(2, refreshFailures));
+      timer = setTimeout(() => refresh(false), delay);
+    }
   }
-  document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('home').hidden) refresh(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('home').hidden) { refreshFailures = 0; refresh(true); } });
+  window.addEventListener('online', () => { if (!$('home').hidden) { refreshFailures = 0; refresh(true); } });
   window.addEventListener('pageshow', event => {
     if (!event.persisted || $('home').hidden) return;
     const key = history.state?.listKey;
     if (key) restoreListPosition(key, false);
-    refresh();
+    refresh(true);
   });
 
   // What the views of their own work with: the page's helpers, what the computer last said, and the ways into a
@@ -1926,7 +2031,7 @@
     get project() { return project; },
     get computerName() { return computerName; },
     has: feature => !!data && (data.device.features || []).includes(feature),
-    refresh: () => refresh(),
+    refresh: () => refresh(true),
     view(name, made) { views[name] = made; if (data) { if (tab === name && made.open) made.open(); draw(); } }
   };
 

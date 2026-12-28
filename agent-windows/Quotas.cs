@@ -49,9 +49,20 @@ public sealed class Quotas {
     }
     readonly Dictionary<string, Reading> readings = new Dictionary<string, Reading>();
     DateTime nextClaude = DateTime.MinValue, nextCodex = DateTime.MinValue, nextAgy = DateTime.MinValue;
+    int claudeFailures, codexFailures, agyFailures;
     bool askingClaude, askingCodex, askingAgy;
 
-    public Quotas(string dataFolder) { folder = Path.Combine(dataFolder, "quotas"); }
+    /// Next probe delay: normal cadence after a clean reading; shorter retry on first transient failure,
+    /// then exponential backoff back to normalMinutes so transient timeouts recover promptly without looping.
+    public static TimeSpan RetryDelay(bool succeeded, int consecutiveFailures, int normalMinutes) {
+        if (succeeded) return TimeSpan.FromMinutes(normalMinutes);
+        int mins = consecutiveFailures <= 1 ? 2 : consecutiveFailures == 2 ? 5 : normalMinutes;
+        return TimeSpan.FromMinutes(Math.Min(mins, normalMinutes));
+    }
+
+    internal Action Changed;
+    internal readonly ToolPolicy Policy;
+    public Quotas(string dataFolder, ToolPolicy policy) { Policy = policy; folder = Path.Combine(dataFolder, "quotas"); }
     string FileOf(string tool) { return Path.Combine(folder, tool + ".json"); }
 
     /// What a tool told of its limits now.
@@ -67,13 +78,20 @@ public sealed class Quotas {
                 return row;
             }).ToArray() } };
         if (billing != null && billing.Count > 0) kept["billing"] = billing;
+        string fresh = null;
         try {
             Directory.CreateDirectory(folder);
-            string fresh = FileOf(tool) + "." + Guid.NewGuid().ToString("N").Substring(0, 8);
+            string target = FileOf(tool);
+            fresh = target + "." + Guid.NewGuid().ToString("N").Substring(0, 8);
             File.WriteAllText(fresh, json.Serialize(kept), new UTF8Encoding(false));
-            if (File.Exists(FileOf(tool))) File.Replace(fresh, FileOf(tool), null); else File.Move(fresh, FileOf(tool));
+            if (File.Exists(target)) File.Replace(fresh, target, null); else File.Move(fresh, target);
+            fresh = null;
             lock (readings) readings.Remove(tool);
+            if (Changed != null) Changed();
         } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        finally {
+            if (fresh != null) try { if (File.Exists(fresh)) File.Delete(fresh); } catch { }
+        }
     }
     public static readonly string[] ReportedTools = { "claude", "codex", "agy", "gemini", "copilot", "cursor", "opencode" };
 
@@ -103,6 +121,10 @@ public sealed class Quotas {
             if (windows != null && windows.Length > 0 &&
                 Int64.TryParse(Convert.ToString(At(subscription, "at")), out captured) &&
                 captured >= Milliseconds(DateTime.UtcNow.AddMinutes(-15))) {
+                // A later stream event may already report exhaustion while /usage still shows headroom.
+                var stream = ReadKept(tool);
+                if (stream != null && Convert.ToInt64(stream["at"]) >= captured &&
+                    ((Dictionary<string, object>[])stream["windows"]).Any(w => Convert.ToDouble(w["used"]) >= 99.5)) return stream;
                 subscription["tool"] = tool;
                 return subscription;
             }
@@ -384,23 +406,30 @@ public sealed class Quotas {
     }
 
     // ---- Account usage is refreshed beside the report without running a model.
-    public void AskClaude(string launcher) {
+    public void AskClaude(string launcher, bool force = false) {
         if (String.IsNullOrEmpty(launcher)) return;
         lock (gate) {
-            if (askingClaude || DateTime.UtcNow < nextClaude) return;
+            if (askingClaude || !force && DateTime.UtcNow < nextClaude) return;
             askingClaude = true;
             nextClaude = DateTime.UtcNow.AddMinutes(5);
         }
         Task.Run(() => {
-            try { AskClaudeNow(launcher); }
+            bool ok = false;
+            try { ok = AskClaudeNow(launcher); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
             catch (System.ComponentModel.Win32Exception) { }
             catch (InvalidOperationException) { }
-            finally { lock (gate) askingClaude = false; }
+            finally {
+                lock (gate) {
+                    askingClaude = false;
+                    claudeFailures = ok ? 0 : Math.Min(claudeFailures + 1, 3);
+                    nextClaude = DateTime.UtcNow.Add(RetryDelay(ok, claudeFailures, 5));
+                }
+            }
         });
     }
-    public void AskClaudeNow(string launcher) {
+    public bool AskClaudeNow(string launcher) {
         const string usage = "--print --output-format json --no-session-persistence --setting-sources user --strict-mcp-config /usage";
         Directory.CreateDirectory(folder);
         var info = new ProcessStartInfo {
@@ -419,34 +448,49 @@ public sealed class Quotas {
                 program.ErrorDataReceived += (sender, args) => { };
                 program.BeginErrorReadLine();
                 var output = program.StandardOutput.ReadToEndAsync();
-                if (!program.WaitForExit(20000) || program.ExitCode != 0 || !output.Wait(2000)) return;
+                if (!program.WaitForExit(20000) || program.ExitCode != 0 || !output.Wait(2000)) return false;
                 var windows = FromClaudeUsage(ParseJsonPayload(output.Result), DateTimeOffset.UtcNow, TimeZoneInfo.Local);
-                if (windows.Count > 0) Note(ClaudeUsageKey, windows);
+                if (windows.Count > 0) { Note(ClaudeUsageKey, windows); return true; }
+                return false;
             } finally {
                 if (!program.HasExited) try { program.Kill(); } catch (InvalidOperationException) { }
             }
         }
     }
-    public void AskCodex(string launcher) {
+    public void AskCodex(string launcher, bool force = false) {
         if (String.IsNullOrEmpty(launcher)) return;
-        lock (gate) { if (askingCodex || DateTime.UtcNow < nextCodex) return; askingCodex = true; nextCodex = DateTime.UtcNow.AddMinutes(10); }
+        lock (gate) { if (askingCodex || !force && DateTime.UtcNow < nextCodex) return; askingCodex = true; nextCodex = DateTime.UtcNow.AddMinutes(10); }
         Task.Run(() => {
-            try { AskCodexNow(launcher); }
+            bool ok = false;
+            try { ok = AskCodexNow(launcher); }
             catch (Exception) { }
-            finally { lock (gate) askingCodex = false; }
+            finally {
+                lock (gate) {
+                    askingCodex = false;
+                    codexFailures = ok ? 0 : Math.Min(codexFailures + 1, 3);
+                    nextCodex = DateTime.UtcNow.Add(RetryDelay(ok, codexFailures, 10));
+                }
+            }
         });
     }
-    public void AskAgy(string launcher) {
+    public void AskAgy(string launcher, bool force = false) {
         if (String.IsNullOrEmpty(launcher)) return;
-        lock (gate) { if (askingAgy || DateTime.UtcNow < nextAgy) return; askingAgy = true; nextAgy = DateTime.UtcNow.AddMinutes(10); }
+        lock (gate) { if (askingAgy || !force && DateTime.UtcNow < nextAgy) return; askingAgy = true; nextAgy = DateTime.UtcNow.AddMinutes(10); }
         Task.Run(() => {
-            try { AskAgyNow(launcher); }
+            bool ok = false;
+            try { ok = AskAgyNow(launcher); }
             catch (Exception) { }
-            finally { lock (gate) askingAgy = false; }
+            finally {
+                lock (gate) {
+                    askingAgy = false;
+                    agyFailures = ok ? 0 : Math.Min(agyFailures + 1, 3);
+                    nextAgy = DateTime.UtcNow.Add(RetryDelay(ok, agyFailures, 10));
+                }
+            }
         });
     }
-    public void AskAgyNow(string launcher) {
-        if (String.IsNullOrEmpty(launcher)) return;
+    public bool AskAgyNow(string launcher) {
+        if (String.IsNullOrEmpty(launcher)) return false;
         var info = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false) };
         info.EnvironmentVariables["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
         if (launcher.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase) || launcher.EndsWith(".bat", StringComparison.OrdinalIgnoreCase)) {
@@ -462,21 +506,24 @@ public sealed class Quotas {
                 program.StandardInput.Close();
                 var stdout = program.StandardOutput.ReadToEndAsync();
                 var stderr = program.StandardError.ReadToEndAsync();
-                if (!program.WaitForExit(30000)) { try { program.Kill(); } catch { } return; }
+                if (!program.WaitForExit(30000)) { try { program.Kill(); } catch { } return false; }
                 string text = (stdout.Wait(2000) ? stdout.Result : "") ?? "";
                 string err = (stderr.Wait(2000) ? stderr.Result : "") ?? "";
                 object parsed = ParseJsonPayload(text);
                 if (parsed != null) {
                     var windows = FromAgy(parsed);
-                    if (windows.Count > 0) { Note("agy", windows); return; }
-                    if (program.ExitCode == 0) { Unknown("agy", "Antigravity CLI 没有给出额度"); return; }
+                    if (windows.Count > 0) { Note("agy", windows); return true; }
+                    if (program.ExitCode == 0) { Unknown("agy", "Antigravity CLI 没有给出额度"); return true; }
                 }
                 string combined = (text + "\n" + err);
                 if (program.ExitCode == 2 || combined.IndexOf("GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase) >= 0 || combined.IndexOf("api key", StringComparison.OrdinalIgnoreCase) >= 0 || combined.IndexOf("no account quota", StringComparison.OrdinalIgnoreCase) >= 0) {
                     Unknown("agy", "Antigravity CLI 用 Google 账号登录后才能读取额度");
+                    return true;
                 } else if (program.ExitCode != 0 && (combined.IndexOf("not logged in", StringComparison.OrdinalIgnoreCase) >= 0 || combined.IndexOf("login", StringComparison.OrdinalIgnoreCase) >= 0 || combined.IndexOf("auth", StringComparison.OrdinalIgnoreCase) >= 0)) {
                     Unknown("agy", "Antigravity CLI 登录后才能读取额度");
+                    return true;
                 }
+                return false;
             } finally { try { if (!program.HasExited) program.Kill(); } catch { } }
         }
     }
@@ -491,7 +538,7 @@ public sealed class Quotas {
         }
         return null;
     }
-    internal void AskCodexNow(string launcher) {
+    internal bool AskCodexNow(string launcher) {
         var info = new ProcessStartInfo { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = new UTF8Encoding(false) };
         if (launcher.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)) { info.FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"); info.Arguments = "/d /s /c \"\"" + launcher + "\" app-server\""; }
         else { info.FileName = launcher; info.Arguments = "app-server"; }
@@ -546,7 +593,8 @@ public sealed class Quotas {
                     read = program.StandardOutput.ReadLineAsync();
                 }
                 if (login.Length == 0 && externalProvider) login = "apiKey";
-                if (accountRead || limitsRead) NoteCodex(limits, login, login == "apiKey" && balanceQuery != null ? balanceQuery.Read() : null);
+                if (accountRead || limitsRead) { NoteCodex(limits, login, login == "apiKey" && balanceQuery != null ? balanceQuery.Read() : null); return true; }
+                return false;
             } finally { try { if (!program.HasExited) program.Kill(); } catch { } }
         }
     }
@@ -560,7 +608,7 @@ public sealed class Quotas {
         using (var input = Console.OpenStandardInput()) using (var reader = new StreamReader(input, new UTF8Encoding(false))) given = reader.ReadToEnd();
         List<Window> windows = new List<Window>();
         try { windows = FromClaudeStatus(json.DeserializeObject(given.Trim().TrimStart('﻿'))); } catch (ArgumentException) { } catch (InvalidOperationException) { }
-        if (windows.Count > 0) new Quotas(dataFolder).Note("claude", windows);
+        if (windows.Count > 0) new Quotas(dataFolder, new ToolPolicy(dataFolder, TerminalAgent.FindTool)).Note("claude", windows);
         string line;
         if (!String.IsNullOrEmpty(then)) line = Run(then, given);
         else line = String.Join(" · ", windows.Select(w => Said(w.Name) + " " + Math.Round(w.Used) + "%"));

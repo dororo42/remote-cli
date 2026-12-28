@@ -1,6 +1,7 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { findProjectFiles, listFiles, uploadAttachment } from '../runtime/api';
+import { UnknownDelivery } from '../runtime/chatOutbox';
 import {
   appendReturnedDraftText,
   applyAutocompleteChoice,
@@ -74,22 +75,35 @@ interface Props {
   /** Text to put into the box, e.g. a cited file or recalled queued prompt (changes when `nonce` does). */
   insert?: { nonce: number; text: string; mode?: 'cite' | 'return' } | null;
   onDraftDirtyChange?: (dirty: boolean) => void;
-  onSend: (text: string, pictures: string[]) => Promise<void>;
+  delivered?: (operation: string) => boolean;
+  onSend: (text: string, pictures: string[], queue: boolean) => Promise<void>;
   onStop: () => Promise<void>;
   onStopAndSend?: (text: string, pictures: string[]) => Promise<void>;
   /** What stands at the end of the box before the round button (the tool and its model). */
-  tail?: ComponentChildren;
+  tail?: (busy: boolean) => ComponentChildren;
 }
 
 /** The box a message is written in: the words take the whole width, what is done with them sits under them. */
 export function Composer(p: Props) {
   const [text, setText] = useState('');
   const [caret, setCaret] = useState(0);
-  const [pictures, setPictures] = useState<string[]>([]);
+  const [pictures, setPictures] = useState<string[]>(() => {
+    if (!p.terminalDraftKey) return [];
+    try {
+      const paths = JSON.parse(consoleDraftStore.get(`${p.terminalDraftKey}:attachments`) || '[]');
+      if (!Array.isArray(paths)) return [];
+      const folder = '.remote-ai/attachments/';
+      const valid = paths.filter((path): path is string => typeof path === 'string' && path.startsWith(folder)
+        && window.RemoteAttachmentNames.name.test(path.slice(folder.length)));
+      return [...new Set(valid)].slice(0, MAX_ATTACHMENTS);
+    } catch { return []; }
+  });
   const [stashed, setStashed] = useState('');
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const [note, setNote] = useState('');
+  const revision = useRef(0);
+  const [uncertain, setUncertain] = useState<{ error: UnknownDelivery; version: number; files: string[] } | null>(null);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
@@ -114,11 +128,17 @@ export function Composer(p: Props) {
       setCaret(0);
     }
     setStashed(loadPromptStash(p.draftKey));
-    setPictures([]);
     setNote('');
     setDismissedKey(null);
     setMenuIdx(0);
   }, [p.draftKey]);
+
+  useEffect(() => {
+    if (!p.terminalDraftKey) return;
+    const key = `${p.terminalDraftKey}:attachments`;
+    const value = pictures.length ? JSON.stringify(pictures) : '';
+    if (consoleDraftStore.get(key) !== value) consoleDraftStore.set(key, value);
+  }, [pictures]);
 
   const hasDraft = Boolean(text.trim() || pictures.length > 0);
   useEffect(() => {
@@ -219,6 +239,7 @@ export function Composer(p: Props) {
   }, [text]);
 
   const keep = (value: string) => {
+    revision.current++;
     setText(value);
     consoleDraftStore.set(p.draftKey, value);
     try {
@@ -274,17 +295,31 @@ export function Composer(p: Props) {
     }
   };
 
-  const send = async () => {
+  // A receipt may arrive via the live conversation before the retry request returns.
+  const delivered = uncertain && p.delivered?.(uncertain.error.operation);
+  useLayoutEffect(() => {
+    if (!delivered || !uncertain) return;
+    setUncertain(null);
+    if (revision.current === uncertain.version && pictures === uncertain.files) {
+      keep('');
+      setPictures([]);
+    }
+  }, [delivered, uncertain]);
+
+  const send = async (queue = !!p.queueMode) => {
     const words = text.trim();
     if ((!words && pictures.length === 0) || sending || uploading || p.disabled) return;
     setSending(true);
     setNote('');
+    setUncertain(null);
+    const version = revision.current;
     try {
-      await p.onSend(words, pictures);
+      await p.onSend(words, pictures, queue);
       if (box.current?.value === text) keep('');
       setPictures((current) => current.filter((path) => !pictures.includes(path)));
     } catch (err: any) {
-      setNote(err?.message || '没有发出');
+      if (err instanceof UnknownDelivery) setUncertain({ error: err, version, files: pictures });
+      else setNote(err?.message || '没有发出');
     } finally {
       setSending(false);
     }
@@ -318,12 +353,13 @@ export function Composer(p: Props) {
   const canSteerNow = Boolean(p.busy && p.canStop && p.onStopAndSend && hasDraft);
   const shortHint = uploading ? '上传中…' : p.stopping ? '已请求停止' : p.queueMode
     ? '本轮结束后发送' : p.busy ? '可以继续补充' : '';
+  const feedback = note || uncertain?.error.message;
   const hintText = uploading
     ? '正在上传附件…'
     : p.stopping
-      ? '已请求停止 · 现在发送将立即执行新指令'
+      ? '正在停止当前轮…'
       : canSteerNow
-        ? 'Enter 加入待发 · Ctrl+Enter 停止并发送'
+        ? `${p.queueMode ? 'Enter 加入待发' : 'Enter 立即补充'} · Ctrl+Enter 停止并发送`
         : p.queueMode
           ? 'Enter 加入待发（本轮结束后合并一次发出）'
           : p.busy
@@ -339,7 +375,7 @@ export function Composer(p: Props) {
         send();
       }}
     >
-      {(note || p.disabled) && <div class={`composer-note${note && !note.startsWith('已暂存') && !note.startsWith('已自动') ? ' bad' : ''}`}>{note || p.disabled}</div>}
+      {(feedback || p.disabled) && <div class={`composer-note${feedback && !feedback.startsWith('已暂存') && !feedback.startsWith('已自动') ? ' bad' : ''}`}>{feedback || p.disabled}</div>}
       {stashed && (
         <div class="composer-stash" role="status">
           <span class="stash-label">已暂存草稿：{stashed.slice(0, 64)}{stashed.length > 64 ? '…' : ''}</span>
@@ -531,7 +567,11 @@ export function Composer(p: Props) {
             </span>
           </div>
           <div class="composer-right">
-            {p.tail}
+            {p.tail?.(uploading || sending)}
+            {canSteerNow && !p.queueMode && (
+              <button type="button" class="link-btn queue-next" title="本轮结束后合并发送"
+                disabled={sending || uploading || Boolean(p.disabled)} onClick={() => send(true)}>加入待发</button>
+            )}
             {p.busy && p.canStop && p.onStopAndSend && hasDraft && (
               <button
                 type="button"
@@ -544,7 +584,7 @@ export function Composer(p: Props) {
               </button>
             )}
             {p.busy && p.canStop && (
-              <button type="button" class="round-btn stop" title="停止" disabled={sending} onClick={stop}>
+              <button type="button" class="round-btn stop" title="停止" disabled={sending || p.stopping} onClick={stop}>
                 <span class="stop-mark" aria-hidden="true" />
                 <span class="vh">停止</span>
               </button>
@@ -552,14 +592,26 @@ export function Composer(p: Props) {
             {(!p.busy || !p.canStop || hasDraft) && (
               <button
                 type="submit"
-                class={`round-btn send${hasDraft ? ' ready' : ''}`}
-                title={p.queueMode ? '加入待发' : '发送'}
+                class={`round-btn send${hasDraft ? ' ready' : ''}${p.queueMode ? ' is-queue' : ''}`}
+                title={p.queueMode ? '加入待发队列（本轮结束后自动合并发送）' : '立即发送'}
+                aria-label={sending ? '发送中' : p.queueMode ? '加入待发' : '发送'}
                 disabled={sending || uploading || Boolean(p.disabled) || !hasDraft}
               >
-                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                  <path d="M12 19V5.5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-                <span class="vh">{sending ? '发送中' : p.queueMode ? '加入待发' : '发送'}</span>
+                {p.queueMode ? (
+                  <>
+                    <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+                      <path d="M5 7h10M5 12h7M5 17h7M17 11v8M13 15h8" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span class="send-mode-tag">{sending ? '发送中' : '加入待发'}</span>
+                  </>
+                ) : (
+                  <>
+                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                      <path d="M12 19V5.5M6 11l6-6 6 6" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span class="vh">{sending ? '发送中' : '发送'}</span>
+                  </>
+                )}
               </button>
             )}
           </div>

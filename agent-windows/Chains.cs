@@ -49,15 +49,20 @@ public sealed class Chains {
     }
     void Save() {
         if (file == null) return;
+        string fresh = null;
         try {
             var kept = items.Select(item => new Dictionary<string, object> { { "id", item.Id }, { "from_tool", item.FromTool }, { "from", item.From }, { "from_title", item.FromTitle }, { "to_tool", item.ToTool }, { "to", item.To },
                 { "to_title", item.ToTitle }, { "left", item.Left }, { "rounds", item.Rounds }, { "runs", item.Runs }, { "last_at", item.LastAt }, { "last_ok", item.LastOk }, { "last_note", item.LastNote },
                 { "text", Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(item.Text), null, DataProtectionScope.CurrentUser)) } }).ToArray();
             Directory.CreateDirectory(Path.GetDirectoryName(file));
-            string fresh = file + ".tmp";
+            fresh = file + ".tmp";
             File.WriteAllText(fresh, json.Serialize(kept), new UTF8Encoding(false));
             if (File.Exists(file)) File.Replace(fresh, file, null); else File.Move(fresh, file);
+            fresh = null;
         } catch (IOException) { } catch (UnauthorizedAccessException) { } catch (CryptographicException) { }
+        finally {
+            if (fresh != null) try { if (File.Exists(fresh)) File.Delete(fresh); } catch { }
+        }
     }
     void Tell() { var told = Changed; if (told != null) { try { told(); } catch { } } }
 
@@ -83,7 +88,13 @@ public sealed class Chains {
         lock (gate) {
             int known = items.FindIndex(one => one.Id == item.Id);
             if (known < 0 && items.Count >= Most) throw new InvalidOperationException("最多保存 " + Most + " 条接力");
-            if (known >= 0) items[known] = item; else items.Add(item);
+            if (known >= 0) {
+                item.Runs = items[known].Runs;
+                item.LastAt = items[known].LastAt;
+                item.LastOk = items[known].LastOk;
+                item.LastNote = items[known].LastNote;
+                items[known] = item;
+            } else items.Add(item);
             Save();
         }
         Tell();

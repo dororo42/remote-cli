@@ -82,6 +82,8 @@
         await new Promise(done => setTimeout(done, n < 3 ? 150 : 400));
         result = await this.api('api/terminal', op);
       }
+      if (payload.replace_empty && (result.state === 'queued' || result.result?.unconfirmed))
+        throw Object.assign(new Error(result.error || '切换结果尚未确认，请刷新查看'), { terminal: result.terminal });
       if (result.error) throw new Error(result.error);
       if (result.state === 'queued') throw new Error('电脑没有响应，请确认电脑端程序在运行');
       return result;
@@ -127,8 +129,8 @@
     teamTools() {
       const device = (this.data || {}).device || {};
       const feats = device.features || [];
-      const flagged = (device.tools || []).filter(tool => feats.includes(tool + '-team'));
-      return flagged.length ? flagged : NEW_TOOLS.filter(tool => (device.tools || []).includes(tool) && chatCapable(this, tool));
+      const flagged = (device.tools || []).filter(tool => RemoteToolPolicy.visible(device, tool) && feats.includes(tool + '-team'));
+      return flagged.length ? flagged : NEW_TOOLS.filter(tool => RemoteToolPolicy.visible(device, tool) && (device.tools || []).includes(tool) && chatCapable(this, tool));
     }
 
     // ================= forwarding context to another open conversation (or swapping a collaboration member)
@@ -148,7 +150,7 @@
           if (from.terminal && state.member === undefined) { p.body.append(ui.loading(), ui.loading()); return; }
           const listed = work.find(from.id);
           const takers = work.takersOf(from.id);
-          const offers = takers.map(c => ({ key: c.id, c, tool: c.tool, label: c.title || TOOLS[c.tool], detail: c.where + (c.place ? ' · ' + c.place : ''), tint: tint(c.tool), icon: ['claude', 'codex', 'agy'].includes(c.tool) ? c.tool : 'chat' }));
+          const offers = takers.map(c => ({ key: c.id, c, tool: c.tool, label: c.title || TOOLS[c.tool], detail: c.where + (c.place ? ' · ' + c.place : ''), tint: tint(c.tool), icon: mark(c.tool) }));
           offers.sort((a, b) => (a.tool === from.tool) - (b.tool === from.tool));
           if (!offers.some(o => o.key === state.to)) state.to = (offers.find(o => o.tool && o.tool !== from.tool) || offers[0] || {}).key || '';
           const chosen = offers.find(o => o.key === state.to);
@@ -186,14 +188,17 @@
     // The chat-capable tools available in the conversation's project (used by the bottom-right AI switcher).
     freshTools(from) {
       const device = (this.data || {}).device || {};
-      return from.dir && this.has('chat') ? NEW_TOOLS.filter(tool => (device.tools || []).includes(tool) && chatCapable(this, tool)) : [];
+      return from.dir && this.has('chat') ? NEW_TOOLS.filter(tool => RemoteToolPolicy.visible(device, tool) && (device.tools || []).includes(tool) && chatCapable(this, tool)) : [];
     }
-    // How much of its limits a tool has left in percent, where the computer knows it (primary pool first), or null.
-    quotaLeft(tool) {
-      const device = (this.data || {}).device || {};
-      const q = (device.quotas || []).find(one => one.tool === tool);
-      const all = (q && q.windows) || [], main = all.filter(w => !w.group), pool = main.length ? main : all;
-      return pool.length ? Math.round(Math.min(...pool.map(w => Math.max(0, Math.min(100, 100 - (Number(w.used) || 0)))))) : null;
+    // Display only. Automatic selection uses the original numeric readings.
+    quotaLeft(tool) { return RemoteWork.quotaLeft(this.data?.device, tool); }
+    static quotaLeft(device, tool) {
+      const q = device?.quotas?.find(one => one.tool === tool);
+      const all = (q && q.windows) || [], main = all.filter(w => !w.group);
+      const pool = (main.length ? main : all).filter(w => !(q.at < w.resets * 1000 && w.resets * 1000 <= Date.now()));
+      if (!pool.length) return null;
+      const left = Math.min(...pool.map(w => Math.max(0, Math.min(100, 100 - (Number(w.used) || 0)))));
+      return left > 0 && left < 1 ? '<1' : Math.round(left);
     }
     // A team member's work given to another AI in the same task (`team_swap`): it takes over with the task's record and
     // the folder's changes, and the conversation that takes over is shown in place of this one.
@@ -206,7 +211,7 @@
         if (!['running', 'paused'].includes(team.state)) { p.body.append(ui.summary('协作任务已结束，在协作页发新要求后再换 AI', 'bad', 'hand')); return; }
         if (!tools.length) { p.body.append(ui.summary('电脑上没有可以接手的其它 AI', 'bad', 'hand')); return; }
         if (!tools.includes(state.to)) state.to = tools[0];
-        p.body.append(ui.section('在协作中交给', ui.group(...tools.map(tool => ui.row({ icon: tool, tint: tint(tool), label: TOOLS[tool], checked: tool === state.to, act: () => { state.to = tool; p.refresh(); } })))));
+        p.body.append(ui.section('在协作中交给', ui.group(...tools.map(tool => ui.row({ icon: mark(tool), tint: tint(tool), label: [TOOLS[tool], RemoteToolPolicy.summary(work.data.device, tool)].filter(Boolean).join(' · '), checked: tool === state.to, act: () => { state.to = tool; p.refresh(); } })))));
         const note = ui.area({ id: 'handoff-note', value: state.note, placeholder: '补充说明（可不填）', max: 1000, rows: 3, label: '补充说明' }, value => { state.note = value; });
         p.body.append(ui.section('补充说明', note));
         const go = ui.go('交给 ' + TOOLS[state.to] + ' 接手', async () => {
@@ -399,13 +404,14 @@
       const RULES_KEY = 'remotecli.team.rules';
       const savedRules = () => { try { return localStorage.getItem(RULES_KEY) || ''; } catch { return ''; } };
       const keepRules = text => { try { if (text) localStorage.setItem(RULES_KEY, text); else localStorage.removeItem(RULES_KEY); } catch { } };
-      const cleanTitle = (from.title || '').trim();
-      const genericTitle = !cleanTitle || cleanTitle === '对话' || cleanTitle === '新的对话' || cleanTitle === TOOLS[from.tool];
+      const { goals, resume } = window.RemotePromotion;
+      const presets = { ...goals };
+      if (from.draft && from.draft.length <= 4000) presets['使用输入框草稿'] = from.draft;
       const state = {
         id: newId(),
-        mode: 'lead',
+        mode: work.has('teams-panel') ? 'panel' : 'lead',
         autoRoster: true,
-        goal: genericTitle ? '' : cleanTitle,
+        goal: goals['接着完善'],
         rules: savedRules(),
         rounds: 3,
         members: [],
@@ -422,14 +428,9 @@
           }
           const why = work.ready('转为协作');
           const tools = work.teamTools();
-          const device = (work.data || {}).device || {};
-          const remaining = tool => {
-            const q = (device.quotas || []).find(one => one.tool === tool);
-            const all = (q && q.windows) || [], main = all.filter(w => !w.group), pool = main.length ? main : all;
-            const least = pool.length ? Math.min(...pool.map(w => Math.max(0, Math.min(100, 100 - (Number(w.used) || 0))))) : null;
-            return least === null ? null : Math.round(least);
-          };
-          const named = tools.map(tool => { const left = remaining(tool); return [tool, (TOOLS[tool] || tool) + (left === null ? '' : ' · 剩 ' + left + '%')]; });
+          const automatic = tools.filter(t => RemoteToolPolicy.automatic(work.data.device, t));
+          const remaining = tool => work.quotaLeft(tool);
+          const named = tools.map(tool => { const left = remaining(tool); return [tool, [TOOLS[tool], RemoteToolPolicy.summary(work.data.device, tool)].filter(Boolean).join(' · ') + (left === null ? '' : ' · 剩 ' + left + '%')]; });
 
           p.body.append(ui.who({
             icon: mark(from.tool), tint: tint(from.tool),
@@ -442,12 +443,10 @@
           if (!tools.includes(from.tool)) { p.body.append(ui.summary((TOOLS[from.tool] || from.tool) + ' 暂不支持参与协作', 'bad', 'spark')); return; }
 
           if (!state.reviewer || !tools.includes(state.reviewer)) {
-            state.reviewer = tools.find(t => t !== from.tool) || from.tool;
+            state.reviewer = automatic.find(t => t !== from.tool) || '';
           }
           if (!state.members.length) {
-            const first = tools.find(t => t !== from.tool) || from.tool;
-            const second = tools.find(t => t !== from.tool && t !== first) || '';
-            state.members = second ? [first, second] : [first];
+            state.members = automatic.filter(t => t !== from.tool).slice(0, 2);
           }
 
           const modeChoices = tools.length >= 2 ? [['lead', '分工协作'], ['review', '写审']] : [['lead', '分工协作']];
@@ -463,7 +462,13 @@
           }, { label: '方式', full: true }), modeHint));
 
           const goal = ui.area({ id: 'promote-goal', value: state.goal, placeholder: '要协作完成什么（可补充要求或约束）', max: 4000, rows: 3, label: '目标' }, value => { state.goal = value; });
-          p.body.append(ui.section('目标', goal));
+          const shortcuts = el('div', { className: 'rs-chips' }, ...Object.entries(presets).map(([title, text]) =>
+            el('button', { type: 'button', className: 'rs-chip', textContent: title, onclick: () => {
+              goal.box.value = text;
+              goal.box.dispatchEvent(new Event('input'));
+            } })));
+          p.body.append(ui.section('共同要求', [shortcuts, goal], (from.terminal ? '' : '确认后恢复原对话。') +
+            '电脑会从可读取的对话记录提取背景摘要。可补充稿件路径和本轮重点。每个成员单独消耗额度。'));
 
           if (state.mode === 'lead') {
             p.body.append(ui.section('组队方式', ui.seg([['auto', '自动组队'], ['manual', '指定成员']], state.autoRoster ? 'auto' : 'manual', value => {
@@ -473,7 +478,7 @@
             if (!state.autoRoster) {
               const memberRows = state.members.map((tool, idx) => { const left = remaining(tool); return ui.row({
                 icon: mark(tool), tint: tint(tool),
-                label: '执行成员 ' + (idx + 1) + ' · ' + (TOOLS[tool] || tool),
+                label: '执行成员 ' + (idx + 1) + ' · ' + [TOOLS[tool], RemoteToolPolicy.summary(work.data.device, tool)].filter(Boolean).join(' · '),
                 detail: left !== null ? '剩余额度 ' + left + '%' : '点击切换工具',
                 end: state.members.length > 1 ? el('button', {
                   type: 'button', className: 'rs-mini', textContent: '移除',
@@ -501,7 +506,7 @@
             }
           } else {
             if (state.mode === 'panel') {
-              if (!state.reviewers) state.reviewers = tools.filter(t => t !== from.tool).concat(from.tool).slice(0, 2);
+              if (!state.reviewers) state.reviewers = automatic.filter(t => t !== from.tool).concat(automatic.filter(t => t === from.tool)).slice(0, 2);
               p.body.append(ui.section('独立审查', ui.chips(named, { chosen: state.reviewers, multi: true, label: '会审成员' }, value => { state.reviewers = value; }), '选 2 至 3 个工具。与主笔用同一工具时，另开只读对话。'));
             } else p.body.append(ui.section('审查', ui.chips(named, { chosen: state.reviewer, label: '审查的 AI' }, value => { state.reviewer = value; }), '审查的 AI 以只读方式运行'));
             p.body.append(ui.section('最多几轮', ui.seg(ROUNDS.map(n => [n, n + ' 轮']), state.rounds, value => { state.rounds = value; }, { label: '轮数', full: true })));
@@ -522,6 +527,7 @@
             if (state.mode === 'lead') {
               const roster = [{ role: 'leader', tool: from.tool, model: '' }];
               if (!state.autoRoster) {
+                if (!state.members.length) throw new Error('请选择执行成员');
                 state.members.slice(0, 3).forEach((tool, idx) => {
                   const entry = { role: 'member-' + (idx + 1), tool, model: defaultModel(tool) };
                   const eff = defaultEffort(tool);
@@ -532,6 +538,7 @@
               item = { id: state.id, mode: 'lead', dir: from.dir, goal: text, tools: roster.map(r => r.tool), roster, from_terminal: from.terminal };
               if (state.autoRoster) item.auto_roster = true;
             } else {
+              if (state.mode === 'review' && !state.reviewer) throw new Error('请选择审查工具');
               const reviewers = state.mode === 'panel' ? state.reviewers : [state.reviewer];
               if (state.mode === 'panel' && (reviewers.length < 2 || reviewers.length > 3)) throw new Error('请选择 2 至 3 个审查工具');
               item = { id: state.id, mode: state.mode, dir: from.dir, goal: text, tools: [from.tool, ...reviewers], rounds: state.rounds, from_terminal: from.terminal };
@@ -543,6 +550,10 @@
               }
             }
             if (trimmedRules) item.rules = trimmedRules;
+            if (!from.terminal) {
+              from.terminal = await resume(payload => work.terminal(payload), { session: from.id, tool: from.tool, dir: from.dir });
+              item.from_terminal = from.terminal;
+            }
             const made = await work.work('team_start', { item });
             p.sheet.close(made.team || true, true);
             work.toast('已转为协作任务');
@@ -593,5 +604,6 @@
   RemoteWork.nextOf = nextOf;
   RemoteWork.daysSaid = daysSaid;
   RemoteWork.TOOLS = TOOLS;
+  RemoteWork.mark = mark;
   window.RemoteWork = RemoteWork;
 })();

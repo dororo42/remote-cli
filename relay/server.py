@@ -29,7 +29,7 @@ import relay  # noqa: E402
 import rpc_v2  # noqa: E402
 import websocket  # noqa: E402
 
-VERSION = "2.4.3"
+VERSION = "2.5.0"
 SESSION_DAYS = 90
 LOGIN_TRIES, LOGIN_LOCK, LOGIN_TRIES_ALL = 6, 900, 40
 BODY_LIMIT = 4 * 1024 * 1024
@@ -74,13 +74,25 @@ def _page(full):
 _LINK = re.compile(r'((?:src|href)="|url\(")([^"?#:]+\.(?:js|css|woff2|png|webp|svg|ico|webmanifest))(")')
 
 
+def _within(root, target):
+    """True when `target` resolves inside `root` after following symlinks and normalizing drive/case."""
+    try:
+        real_root = os.path.realpath(root)
+        real_target = os.path.realpath(target)
+        return os.path.commonpath([real_root, real_target]) == real_root and real_target != real_root
+    except ValueError:
+        return False
+
+
 def _marked(full, root):
     """An HTML page with the marks of its files: its tag, its content, and its content compressed."""
     folder = os.path.dirname(full)
 
     def mark(found):
+        if "\\" in found.group(2):
+            return found.group(0)
         target = os.path.normpath(os.path.join(folder, *found.group(2).split("/")))
-        if not target.startswith(root + os.sep) or not os.path.isfile(target):
+        if not _within(root, target) or not os.path.isfile(target):
             return found.group(0)
         return "%s%s?v=%s%s" % (found.group(1), found.group(2), _page(target)[1][:12], found.group(3))
 
@@ -409,12 +421,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _static(self, path, mark=""):
         root = self.server.web
+        if "\\" in path:
+            return self._json(404, {"error": "not found"})
         name = "index.html" if path in ("", "/") else path.lstrip("/")
         if name.endswith("/"):
             name += "index.html"
         full = os.path.normpath(os.path.join(root, *name.split("/")))
         kind = TYPES.get(os.path.splitext(full)[1].lower())
-        if not full.startswith(root + os.sep) or kind is None or not os.path.isfile(full):
+        if not _within(root, full) or kind is None or not os.path.isfile(full):
             return self._json(404, {"error": "not found"})
         _, tag, data, packed = _page(full)
         if full.lower().endswith(".html"):
@@ -468,7 +482,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/terminal":
                 wait = max(0.0, min(25.0, float(first("wait", "0"))))
                 rev = max(0, int(first("rev", "0")))
-                return self._json(200, terminals.overview(first("terminal"), int(first("after", "0")), wait=wait, rev=rev))
+                term = first("terminal")
+                if not term:
+                    body, is_gz = terminals.overview_encoded(wait=wait, rev=rev, want_gzip=self._gzip())
+                    extra = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"} if is_gz else None
+                    return self._send(200, body, extra=extra)
+                return self._json(200, terminals.overview(term, int(first("after", "0")), wait=wait, rev=rev))
             if path == "/api/terminal/stream":
                 lines = terminals.stream(first("terminal"), int(first("after", "0")))
                 item = next(lines)
@@ -692,7 +711,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "token": token}, {"Set-Cookie": cookie})
         if path == "/api/logout":
             space.sessions.remove(self._token())
-            return self._json(200, {"ok": True}, {"Set-Cookie": "rcli=; Path=%s; Max-Age=0; HttpOnly; SameSite=Strict" % (space.prefix or "/")})
+            return self._json(200, {"ok": True}, {"Set-Cookie": "rcli=; Path=%s; Max-Age=0; HttpOnly; SameSite=Strict%s" % (space.prefix or "/", "; Secure" if self._secure() else "")})
         if not self._authed():
             return self._json(401, {"error": "auth"})
         if path == "/api/ticket":

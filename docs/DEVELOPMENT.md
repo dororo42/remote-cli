@@ -1,12 +1,37 @@
 # 组成、构建和测试
 
+## 额度转交实现与检查
+
+单聊暂停状态保存在数据目录的 `limit-recovery.json`。Windows 的 `LimitRecovery.cs` 和 Linux 的 `limit_recovery.py` 复用空对话替换流程。额度用尽时立即刷新本工具读数，限时约 5 秒保存检查点，并要求接手的 AI 先看检查点和 `git diff`。Linux 单独保留最近 25 个自动创建的 `limit-` 检查点。
+
+候选工具就绪后，收到思考、工具调用、普通正文或审批请求即可接手。会话编号和状态事件只更新计时。连续 90 秒无事件或接手前失败时，保留原对话并隐藏失败候选。替身测试将等待时间设为 600 毫秒，覆盖首步审批、分片额度提示、停止、关闭、额度刷新和重置后继续。
+
+Windows 运行 `python tests/limit_check.py`，另跑 `python tests/limit_check.py git`。Linux 在 `agent-linux` 下运行 `python -m unittest test_limit_recovery`。从无 `.git` 的快照测试时，用 `LIMIT_TEST_REPO` 指定可在本地克隆的 Git 样本。中转检查见 `relay/test_relay.py`。构建总控台后运行 `python tests/limit_ui_check.py <Chrome路径> <截图目录>`，检查 390 和 1280 像素下的状态、操作与旧端兼容。
+
 ## 总控台与长对话
 
 总控台的 `runtime/threads.ts` 按快照整理会话，首次搜索时建立索引。`SearchResults.tsx` 只渲染可见结果和相邻行，`PagedGrid.tsx` 负责卡片分页。`useModal.ts` 管理对话框焦点，`useAutomations.ts` 分别处理任务列表的加载、重试和断线恢复。
 
 `useConversation.ts` 通过 `rpcTransport.ts` 接收实时消息，向前翻页时按序号衔接历史和实时记录。`VirtualTimeline.tsx` 在插入旧记录时保留阅读位置。手机经典对话页的 `web/chat/find.js` 查找已加载的消息和工具输出，Android 工作台由 `AggregateSessions.BoardIndex` 处理跨字段搜索和排序。
 
-修改总控台后，运行 `npm --prefix web-app run typecheck` 和 `npm --prefix web-app run build`，同步提交 `web/console/` 的入口和构建文件。用 `python tests/console_scale_check.py <chrome.exe> <输出目录>` 检查大列表、键盘导航、窄屏工具栏与工作台布局，用 `python tests/console_history_check.py <chrome.exe>` 检查实时连接下的历史翻页、滚动位置、并发消息和待确认操作。`tests/console_ui_check.py` 配合 Windows 测试程序验证工作台快捷入口、待处理筛选和输入框命令与文件引用。`tests/chat_ui_check.py` 检查手机经典对话页的提问定位、模型名称和输入区宽度。
+修改总控台后，运行 `npm --prefix web-app run typecheck` 和 `npm --prefix web-app run build`，同步提交 `web/console/` 的入口和构建文件（构建自动清理旧的哈希资源）。用 `python tests/console_scale_check.py <chrome.exe> <输出目录>` 检查大列表、键盘导航、窄屏工具栏与工作台布局，用 `python tests/console_history_check.py <chrome.exe>` 检查实时连接下的历史翻页、滚动位置、并发消息和待确认操作，用 `python tests/console_ux_check.py <chrome.exe>` 检查侧栏搜索筛选提示、下拉无障碍与筛选、并行看板确认态与待发队列、额度重置提示、长输出目录定位、运行诊断及移动端零溢出。`tests/console_ui_check.py` 配合 Windows 测试程序验证工作台快捷入口、待处理筛选和输入框命令与文件引用。`tests/chat_ui_check.py` 检查手机经典对话页的提问定位、模型名称和输入区宽度。
+
+新建对话时，返回总览保留当前窗口的草稿和选项，取消或创建成功后清空。权限初值取电脑允许的上限，后续上限收紧时同步收紧，放宽时保留原选择。换模型后不支持的思考深度回到默认。额度采集后若已过预计重置时间，该窗口等待下一次采集。已用不足 100% 时保留实际余量，小于 1% 的余量单独标明。
+
+- `python tests/console_new_check.py <chrome.exe> <输出目录>` 使用模拟设备和回执检查表单恢复、权限、设备信息晚到、旁白的项目和追问，以及 Git 刷新后的文件选择。
+- `python tests/console_delivery_check.py <chrome.exe> <输出目录>` 检查安全重试的回执和回显顺序、修改过的草稿和附件、两组待发消息的编辑焦点，以及切换面板和设置中的额度。
+- `python tests/tool_tabs_check.py <chrome.exe> <输出目录>` 在总控台和手机对话页逐一点击工具名称中央，同时检查文本边界、命中目标和选中状态。4、6、11 个工具各测 360、390、1280 和 1097 × 617（设备像素比 1.75）。
+- `node tests/console_quota_check.mjs` 检查余量、重置时间、不同周期并存和候选工具顺序。额度未知的工具排在已知有余量的工具之后，不参与额度用尽后的自动转交。
+
+### 工具可用性与自动派工
+
+Windows 的 `ToolPolicy.cs` 和 Linux 的 `tool_policy.py` 分别由每个电脑端实例持有。发现工具只检查启动文件和 npm 垫片指向的脚本。使用方式保存在数据目录的 `tool-policy.json`。忽略损坏的文件、未知工具和非法值。Linux 的工具列表和协作成员限 Claude Code、Codex、OpenCode、Qoder、Cline、Pi，结构化对话和只读请教限 Claude Code、Codex。
+
+自动候选必须可用且允许自动使用。按有效主额度窗口中的最高已用比例判断，达到 99.5% 就从自动候选中排除。未取得有效读数的工具排在已知有余量的工具之后。用户指定的协作名单可包含仅手动工具，恢复旧任务时保留原指派。更新后接回已打开的对话和删除历史记录直接查找原启动文件。
+
+- `python tests/tool_policy_check.py` 用假启动器统计三段 MCP 对话、目录刷新、自动派工、替补和手动读取的启动次数，并检查重启恢复和损坏的设置。
+- 在 `agent-linux` 和 `relay` 目录分别运行 `python -m unittest test_tool_policy test_delegations test_peers test_teams` 和 `python -m unittest test_relay`。
+- 构建总控台后运行 `python tests/policy_ui_check.py <chrome.exe> <输出目录>`。两端使用 `web/ui/tool-policy.js` 统一显示状态，检查选中工具、刷新、保存失败和跨设备更新。
 
 ## 内嵌页面与终端
 
@@ -83,6 +108,8 @@ powershell -ExecutionPolicy Bypass -File android\build.ps1 -Jdk <JDK 目录> -Sd
 
 CI 的 `Windows session behavior` 作业在 Windows 上编译并运行会话归属、活动状态、操作能力和历史去重测试；Android 的界面源文件检查不依赖 Windows 实现中的具体调用文本。
 
+Windows 扫描外部对话时，对缓存未命中的进程只发起一次 WMI 查询，超过 200 个时读取全部进程，再按请求的进程 ID 筛选。核对启动时间后，按进程 ID 和启动时间缓存返回的命令行（包括空值），查询失败或未返回对应记录的进程在下次扫描时重试。
+
 ```powershell
 # 测试
 python -m unittest discover -s relay -p "test_*.py"
@@ -90,6 +117,7 @@ python3 -m unittest discover -s agent-linux -p "test_*.py"   # Linux 电脑端�
 python tests\e2e_windows.py
 node tests\bridge_check.js                                # 传输选择、连接状态、延迟测量、连续输入和断线重试
 node tests\terminal_scroll_check.js                       # 拖动、惯性、起滑不跳动、画面跟随手指（两侧都有内容、网络停顿时的跟随、滑到列表尽头不漂移）、固定行的识别、只在终端重画时复制画面、滑动图层中途丢失时退回按行滚动、Codex 普通/全屏模式、Claude Code 的滚轮配速、鼠标编码、回到最新和程序自己的回到末尾提示的识别、提示所在行由上面的内容补上
+# 终端从按下位置累计纵向位移。短按应立即停住惯性滚动，已在途的画面校正结束后再比较像素位置。静止长按 480 毫秒会释放滚动层并打开可选文字。移动达到 6 像素会取消选字计时。
 python tests\fullscreen_check.py <chrome.exe>             # 占满屏幕的程序：触摸拖动逐行滚动；滑动时屏幕截图与静止时的终端画面逐像素比对（每一行都在应在的位置，没有遮挡），移动图层时不重画；手机给不出滑动图层、图层中途丢失或复制画面过慢时退回按行滚动；手指点“回到最新”回到末尾，程序自己在画面上给出回到末尾的提示时（Claude Code 的 Jump to bottom）上面的内容下移一行盖住它，不留空行，没有滑动图层时才只盖住这一行，按钮按程序的方式回去；长时间运行后重新打开只读最近的输出且画面完整。真实的中转和电脑端，Codex 用替身程序；屏幕密度按手机取 2.625（`RCLI_TEST_DENSITY` 可改）；读截图需要 Pillow
 python tests\phone_line_check.py [chrome.exe [输出文件夹]]  # 手机切换隧道、局域网和中转；验证到达确认、超时回退及旧进程退出。局域网使用系统分配的回环端口，隧道由测试程序模拟。带浏览器时还验证页面点按。先运行 tools\package_windows.py
 python tests\copy_ui_check.py <chrome.exe> <输出文件夹>    # 复制：总控台的消息、代码、命令和输出，经 App、浏览器接口和普通 http 三种途径；引用；终端的选中、Ctrl+C、使用鼠标的程序、按住选字和 OSC 52
@@ -114,9 +142,21 @@ python tests\begin_ui_check.py <chrome.exe> <输出文件夹>    # 新建对话�
 python tests\notice_check.py                              # 钩子把工具留给手机时电脑屏幕右下角的说明：Codex 的确认请求、等手机消息的停止；没有留住时不显示
 python tests\reach_check.py                               # 电脑上开着的对话：工具的钩子报告的事件由谁回答、何时交给手机，手机的消息怎样送达，以及写入工具配置的条目（用虚构的事件和临时文件夹；先构建电脑端）
 python tests\reach_e2e_check.py [chrome.exe [输出文件夹]]  # 同一件事经真实的中转、电脑端和钩子程序走一遍：列表、确认、发消息，以及列表页上的卡片（虚构的 Codex 目录和事件）；对话的置顶和隐藏由电脑端记住；未加入项目的对话被列出、查看、发消息，文件夹加为项目后归入该项目
+python tests\task_rows_ui_check.py <chrome.exe> <output-dir> # 控制台和手机的子任务归并、检索、跳转和刷新
+python -m unittest discover -s agent-linux -p test_task_links.py  # Linux 的任务索引和增量回填
 python tests\session_copies_check.py                      # 同一段对话只列一次，用虚构的对话文件
 python tests\said_check.py                                # 手机上看到的对话内容：问了什么、答了什么、做了什么，用虚构的对话文件
+python tests\empty_switch_check.py                         # 假工具验证未编号、启动失败重试、思考深度、扫描前交接权限、并发替换、重启与回执重投
+python tests\chat_check.py <电脑端程序所在文件夹> slow       # 新工具握手延迟 10 秒，检查另一终端的消息与停止回执，以及原对话收到消息后拒绝替换
+node --test tests\chat_switch_check.js                     # 旧中转握手、确认面板、超时恢复、截断事件、手机附件去重和发送互斥
+python tests\console_ui_check.py <chrome.exe> <输出目录> <电脑端程序所在文件夹> restore   # 过滤非法或重复附件路径，最多恢复四项
+python tests\console_ui_check.py <chrome.exe> <输出目录> <电脑端程序所在文件夹> phone     # 手机上从 Agy 切换到 Codex Astra，再调整思考深度并发送带附件的草稿
+python tests\console_ui_check.py <chrome.exe> <输出目录> <电脑端程序所在文件夹> console   # 总控台同一流程。两种页面均可在末尾追加旧版中转 server.py 路径，检查先开后关的兼容流程
 python tests\chat_check.py [电脑端程序所在文件夹]            # 手机上的对话（Chats.cs）：经真实的中转和电脑端，两个工具各一遍：带第一句话新建、手机编号随原话返回、回答分段到达、执行前的确认和回答、执行中停止、拒绝、结束；带历史继续保存过的对话。工具是按两者协议说话的替身（tests\chat_standin.py），对话目录是编造的
+python tests\consultations_check.py [full]                   # 请教其他 AI 超过一次调用的等待上限：对方不被打断，回答可续取、可分页；放弃、取消、停止、关闭和失败时的清理。full 用正式的 168 秒上限，约 200 秒
+python tests\agy_consult_live.py [real]                    # 真实 Antigravity CLI 发起超过 180 秒的请教并取回回答；real 时由真实 Claude Code 作答，会消耗账号额度，不在 CI 中运行
+python tests\followup_check.py                            # 隔离的 Codex 和 Claude 驱动，控制停止、启动和完成回执的顺序，检查运行中补充、重复停止、合并消息编号及迟到的完成事件
+python tests\console_followup_check.py <chrome.exe> <截图目录>  # 总控台运行中补充、停止并发送、停止拒绝、编辑与自动合并、浏览器冷启动和终端更换后的恢复
 python tests\chat_ui_check.py <chrome.exe> <输出文件夹>   # 对话页：边写边显示、步骤和实时输出、确认按钮、发消息、停止、继续、结束后再打开；终端页把对话交给对话页；“应用”一点即开始、长按改在桌面应用打开；历史对话按所选方式继续。真实中转，电脑由测试扮演；截图 chat-ask.png、chat-busy.png（即 docs\images\chat.png）、chat-done.png、chat-dark.png、chat-switch.png（切换模型与转交）
 python tests\look_check.py                                # 先看对话再接手、票据登录、手机和电脑共用一个终端；真实的中转和电脑端
 python tests\tunnel_check.py --local                      # 直连回显延迟

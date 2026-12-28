@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { workAction } from '../runtime/api';
+import { pickHealthyPeerTool, remainingLabel, summarizeAllQuotas } from '../runtime/quota';
 import { formatExactTime, formatRelativeTime, getRecencyTier, startOfToday } from '../runtime/time';
 import { useAutomations } from '../runtime/useAutomations';
 import { PagedGrid } from './PagedGrid';
@@ -61,6 +62,8 @@ const DAY_NAMES: Record<number, string> = { 1: '周一', 2: '周二', 3: '周三
 
 /** What a conversation is doing; nothing for one that only lies saved, whose time says the rest. */
 function threadStatus(t: Thread): { label: string; cls: string; pulse?: boolean } | null {
+  if (t.waitingTask) return { label: '子任务等待确认', cls: NEED_STATUS.confirm.cls };
+  if (t.activeTasks) return { label: `${t.activeTasks} 个子任务进行中`, cls: 'st-busy', pulse: true };
   if (t.needs && NEED_STATUS[t.needs]) return NEED_STATUS[t.needs];
   if (t.busy) return { label: '正在执行', cls: 'st-busy', pulse: true };
   if (t.runtime !== 'idle') return { label: runtimeLabel(t) || '已打开', cls: 'st-open' };
@@ -177,6 +180,12 @@ export function Home({
   const activeSchedules = useMemo(() => schedules.filter((s) => s.on), [schedules]);
   const activeChains = useMemo(() => chains.filter((c) => c.left > 0), [chains]);
   const runningTeams = useMemo(() => teamCards.filter((t) => t.state === 'running' || t.confirm || t.state === 'choose'), [teamCards]);
+  const quotaSummaries = useMemo(() => summarizeAllQuotas(device, now), [device?.quotas, now]);
+  const hotQuota = quotaSummaries.find((q) => q.level === 'exhausted' || q.level === 'critical') || null;
+  const hotFallback = useMemo(
+    () => (hotQuota ? pickHealthyPeerTool(hotQuota.tool, device, now) : null),
+    [hotQuota?.tool, device, now],
+  );
   useEffect(() => {
     onAutoCount?.(activeSchedules.length + activeChains.length);
   }, [onAutoCount, activeSchedules, activeChains]);
@@ -215,18 +224,30 @@ export function Home({
       text: s.text,
       on: nextOn,
     };
+    let postponedOnce = false;
     if (s.kind === 'daily') {
       item.time = s.time || '09:30';
       if (s.days && s.days.length > 0 && s.days.length < 7) item.days = s.days;
     } else if (s.kind === 'every') {
       item.minutes = s.minutes || 60;
     } else if (s.kind === 'once') {
-      item.at = s.at && s.at > Date.now() ? s.at : Date.now() + 30 * 60 * 1000;
+      if (s.at && s.at > Date.now()) {
+        item.at = s.at;
+      } else {
+        item.at = Date.now() + 30 * 60 * 1000;
+        if (nextOn) postponedOnce = true;
+      }
     }
     try {
       await workAction('schedule_set', { item });
       await loadAutomations();
-      onToast?.(nextOn ? '已启用定时任务' : '已暂停定时任务');
+      onToast?.(
+        postponedOnce
+          ? '已重新启用定时任务（原时间已过，已顺延至 30 分钟后）'
+          : nextOn
+            ? '已启用定时任务'
+            : '已暂停定时任务',
+      );
     } catch (err: any) {
       onToast?.(err?.message || '更新定时任务失败', true);
     }
@@ -289,14 +310,14 @@ export function Home({
         class={`home-card ${accentCls}${isPicked ? ' is-picked' : ''}${pickingActive ? ' is-selecting' : ''}`}
         onClick={(e) => {
           if (pickingActive || e.ctrlKey || e.metaKey || e.shiftKey) onPick(t, e.shiftKey);
-          else onOpen(t);
+          else onOpen(model.byKey.get(t.waitingTask || '') || t);
         }}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget || e.isComposing) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             if (pickingActive || e.ctrlKey || e.metaKey || e.shiftKey) onPick(t, e.shiftKey);
-            else onOpen(t);
+            else onOpen(model.byKey.get(t.waitingTask || '') || t);
           }
         }}
         onContextMenu={(e) => {
@@ -362,14 +383,14 @@ export function Home({
         class={`home-list-row${isPicked ? ' is-picked' : ''}${pickingActive ? ' is-selecting' : ''}`}
         onClick={(e) => {
           if (pickingActive || e.ctrlKey || e.metaKey || e.shiftKey) onPick(t, e.shiftKey);
-          else onOpen(t);
+          else onOpen(model.byKey.get(t.waitingTask || '') || t);
         }}
         onKeyDown={(e) => {
           if (e.target !== e.currentTarget || e.isComposing) return;
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             if (pickingActive || e.ctrlKey || e.metaKey || e.shiftKey) onPick(t, e.shiftKey);
-            else onOpen(t);
+            else onOpen(model.byKey.get(t.waitingTask || '') || t);
           }
         }}
         onContextMenu={(e) => {
@@ -505,8 +526,9 @@ export function Home({
             {s.last ? (
               <>
                 <span class="hc-sep">·</span>
-                <span class={s.last.ok ? 'auto-ok' : 'auto-bad'}>
+                <span class={s.last.ok ? 'auto-ok' : 'auto-bad'} title={s.last.at ? formatExactTime(s.last.at) : undefined}>
                   {s.last.ok ? '上次成功' : s.last.note || '上次失败'}
+                  {s.last.at ? ` (${formatRelativeTime(s.last.at, now)})` : ''}
                 </span>
               </>
             ) : null}
@@ -565,8 +587,9 @@ export function Home({
             {c.last ? (
               <>
                 <span class="hc-sep">·</span>
-                <span class={c.last.ok ? 'auto-ok' : 'auto-bad'}>
+                <span class={c.last.ok ? 'auto-ok' : 'auto-bad'} title={c.last.at ? formatExactTime(c.last.at) : undefined}>
                   {c.last.ok ? '上次成功' : c.last.note || '上次失败'}
+                  {c.last.at ? ` (${formatRelativeTime(c.last.at, now)})` : ''}
                 </span>
               </>
             ) : null}
@@ -680,7 +703,10 @@ export function Home({
 
             {!online ? (
               <div class="home-offline" role="status">
-                {connected ? '电脑已离线' : '正在重新连接电脑'}，连接恢复后将自动更新对话和任务。
+                <span>{connected ? '电脑已离线' : '正在重新连接电脑'}，连接恢复后将自动更新对话和任务。</span>
+                <button type="button" class="link-btn" onClick={onChanged}>
+                  立即重连
+                </button>
               </div>
             ) : errors.length > 0 && (
               <div class="home-error" role="alert">
@@ -692,14 +718,14 @@ export function Home({
             )}
 
             {view === 'all' && nextThread && !pickingActive && (
-              <button type="button" class="resume-thread" onClick={() => onOpen(nextThread)}>
+              <button type="button" class="resume-thread" onClick={() => onOpen(model.byKey.get(nextThread.waitingTask || '') || nextThread)}>
                 <span class="resume-icon" aria-hidden="true">
                   <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M5 6l6 6-6 6M13 18h6" />
                   </svg>
                 </span>
                 <span class="resume-info">
-                  <span>{nextThread.needs === 'confirm' ? '等待你确认' : nextThread.needs === 'failed' ? '查看错误' : nextThread.needs === 'done' ? '查看回复' : nextThread.busy ? '查看进度' : '继续对话'} · {toolLabel(nextThread.tool)}{nextThread.project && ` / ${nextThread.project}`}</span>
+                  <span>{nextThread.waitingTask ? '子任务等待确认' : nextThread.needs === 'confirm' ? '等待你确认' : nextThread.needs === 'failed' ? '查看错误' : nextThread.needs === 'done' ? '查看回复' : nextThread.busy ? '查看进度' : '继续对话'} · {toolLabel(nextThread.tool)}{nextThread.project && ` / ${nextThread.project}`}</span>
                   <strong>{nextThread.title}</strong>
                 </span>
                 <span class="resume-go">打开 <span aria-hidden="true">→</span></span>
@@ -724,6 +750,64 @@ export function Home({
                   </button>
                 ))}
               </div>
+            )}
+
+            {!tasks && quotaSummaries.length > 0 && (
+              <section class={`home-quota-strip${hotQuota ? ` is-${hotQuota.level}` : ''}`} aria-label="AI 额度与重置时间">
+                <div class="hq-items">
+                  {quotaSummaries.map((q) => (
+                    <div
+                      key={q.tool}
+                      class={`hq-item is-${q.level}`}
+                      title={
+                        q.hasWindows
+                          ? `${q.label}（${q.windowLabel}）：已用 ${q.used}%${q.resetText ? ` · ${q.resetText}` : ''}${q.billingText ? ` · ${q.billingText}` : ''}`
+                          : `${q.label}：${q.billingText || q.why || '暂无额度窗口'}`
+                      }
+                    >
+                      <span class="tool-mark tiny" style={toolBadgeStyle(q.tool)} aria-hidden="true">
+                        {toolMeta(q.tool).mono}
+                      </span>
+                      <span class="hq-meta">
+                        <span class="hq-top">
+                          <strong>{toolMeta(q.tool).short}</strong>
+                          <span class="hq-pct">
+                            {q.hasWindows
+                              ? q.level === 'exhausted'
+                                ? '已用完'
+                                : q.remaining < 1 ? '剩余不足 1%' : `剩 ${remainingLabel(q.remaining)}`
+                              : q.awaitingReset ? '等待更新' : q.billingText || '未读到'}
+                          </span>
+                        </span>
+                        {q.hasWindows && (
+                          <span class="hq-bar" aria-hidden="true">
+                            <span style={{ width: `${Math.min(100, q.used)}%` }} />
+                          </span>
+                        )}
+                        {(q.shortReset || q.billingText || q.why) && (
+                          <span class="hq-reset">
+                            {q.hasWindows ? (q.shortReset || q.billingText) : q.awaitingReset ? q.shortReset : q.why}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                {hotQuota && (
+                  <div class="hq-alert">
+                    <span>
+                      {hotQuota.label} {hotQuota.level === 'exhausted' ? '额度已用完' : hotQuota.remaining < 1 ? '剩余不足 1%' : `余量不足 (${remainingLabel(hotQuota.remaining)})`}
+                      {hotQuota.resetText ? ` · ${hotQuota.resetText}` : ''}
+                      {hotFallback ? ` · 建议改用 ${hotFallback.label}${hotFallback.remaining !== null ? `（剩余${remainingLabel(hotFallback.remaining)}）` : ''}` : ''}
+                    </span>
+                    {onSettings && (
+                      <button type="button" class="link-btn" onClick={onSettings}>
+                        额度详情
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
             )}
 
             {tasks && (

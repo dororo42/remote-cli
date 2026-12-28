@@ -304,7 +304,7 @@
     const streak = computeStreak(stats);
     const bestStreak = Math.max(streak, Number(stats.best_streak) || 0);
     const cell = (name, value, sub) => el('div', null, el('span', { textContent: name }), figure(value), sub ? el('small', { className: 'sum-sub', textContent: sub }) : '');
-    const parts = [head('近 ' + span + ' 天', seg('时间范围', [[7, '7 天'], [14, '14 天'], [30, '30 天']], span, value => { span = value; picked = -1; pickedHour = -1; draw(); }))];
+    const parts = [head('近 ' + span + ' 天', seg('时间范围', [[7, '7 天'], [14, '14 天'], [30, '30 天']], span, value => { span = value; picked = -1; pickedHour = -1; tried = 0; draw(); }))];
     if (!sum('prompts') && !sum('tokens')) return el('section', { id: 'period' }, ...parts, el('p', { className: 'panel none', textContent: '这段时间没有记录' }));
     parts.push(
       el('div', { className: 'panel sums' },
@@ -328,19 +328,25 @@
   function renews(seconds) {
     if (!seconds) return '';
     const left = seconds * 1000 - Date.now();
-    if (left <= 0) return '已重置';
+    if (left <= 0) return '';
     const minutes = Math.round(left / 60000);
     return (minutes < 60 ? minutes + ' 分钟' : minutes < 2880 ? Math.round(minutes / 60) + ' 小时' : Math.round(minutes / 1440) + ' 天') + '后重置';
   }
   const quotaLeft = used => Math.max(0, Math.min(100, 100 - (Number(used) || 0)));
   const quotaBar = used => { const left = quotaLeft(used); return left <= 0 ? 0 : Math.max(2, Math.min(100, left)); };
   const quotaLevel = used => used >= 80 ? 'high' : used > 50 ? 'elevated' : '';
-  function quotaRow(title, w, index) {
-    const left = quotaLeft(w.used), shown = Math.round(left);
+  function quotaRow(title, w, index, at) {
+    const reset = w.resets * 1000;
+    if (at < reset && reset <= Date.now()) {
+      return el('li', null, el('div', { className: 'line' }, el('b', { textContent: title }),
+        el('span', { textContent: '等待更新 · ' + page.ago(at) + '采集' })));
+    }
+    const left = quotaLeft(w.used), next = renews(w.resets);
+    const shown = left > 0 && left < 1 ? '剩余不足 1%' : '剩余 ' + Math.round(left) + '%';
     return el('li', { className: quotaLevel(w.used), style: '--stagger:' + Math.min(index || 0, 8) },
       el('div', { className: 'line' }, el('b', { textContent: title }),
-        el('span', { textContent: '剩余 ' + shown + '%' + (w.resets ? ' · ' + renews(w.resets) : '') })),
-      el('div', { className: 'track', role: 'img', ariaLabel: '剩余 ' + shown + '%' }, el('i', { style: 'width:' + quotaBar(w.used).toFixed(1) + '%' })));
+        el('span', { textContent: shown + (next ? ' · ' + next : '') })),
+      el('div', { className: 'track', role: 'img', ariaLabel: shown }, el('i', { style: 'width:' + quotaBar(w.used).toFixed(1) + '%' })));
   }
   function quotas() {
     const known = (page.data.device.quotas || []).filter(q => q.windows.length || q.why || q.billing);
@@ -352,9 +358,9 @@
       if (q.billing?.type === 'api') lines.push(line('Codex · API 余额',
         q.billing.balance && q.billing.unit ? q.billing.balance + ' ' + q.billing.unit : '暂未读到余额'));
       if (q.billing?.type === 'credits') lines.push(line('Codex · 额外额度', q.billing.unlimited ? '不限量' : q.billing.balance + ' 点'));
-      if (q.why && !q.windows.length) lines.push(line(TOOLS[q.tool] || q.tool, q.why));
+      if (q.why && !q.windows.length) lines.push(line(TOOLS[q.tool] || q.tool, '额度未知'));
       const main = q.windows.filter(w => !w.group), extra = main.length ? q.windows.filter(w => w.group) : [];
-      (main.length ? main : q.windows).forEach(w => lines.push(quotaRow((w.group || TOOLS[q.tool] || q.tool) + ' · ' + windowName(w.name), w, rowIdx++)));
+      (main.length ? main : q.windows).forEach(w => lines.push(quotaRow((w.group || TOOLS[q.tool] || q.tool) + ' · ' + windowName(w.name), w, rowIdx++, q.at)));
       if (extra.length) {
         const open = !!expandedPools[q.tool], pools = new Set(extra.map(w => w.group)).size, warn = !open && extra.some(w => quotaLevel(w.used) === 'high');
         const toggle = el('button', { type: 'button', className: 'quota-more' + (warn ? ' warn' : ''), ariaExpanded: String(open),
@@ -362,7 +368,7 @@
           el('span', { textContent: '其他 ' + pools + ' 个池子' }),
           el('b', { textContent: (warn ? '余量不足 · ' : '') + (open ? '收起 ▴' : '展开 ▾') }));
         const wrap = el('li', { className: 'quota-extra-wrap' }, toggle);
-        if (open) wrap.append(el('ul', { className: 'quota-extra' }, ...extra.map((w, idx) => quotaRow(w.group + ' · ' + windowName(w.name), w, idx))));
+        if (open) wrap.append(el('ul', { className: 'quota-extra' }, ...extra.map((w, idx) => quotaRow(w.group + ' · ' + windowName(w.name), w, idx, q.at))));
         lines.push(wrap);
       }
     });
@@ -404,14 +410,54 @@
     deviceRows.push(row('computer', 't-accent', '电脑设置', '连接线路、远程访问与工具', page.usable() ? '在线' : '离线', () => { location.href = 'computer/'; }, page.usable() ? 'on' : ''));
     const dataRows = [row('chart', 't-agy', '工作统计', '每日趋势、工具占比与 Token 吞吐', expanded ? '收起' : '查看', () => { expanded = !expanded; draw(); })];
     if (native && native.update) dataRows.push(row('update', 't-muted', '检查更新', 'Remote AI 手机端', native.version ? 'v' + native.version() : '', () => native.update()));
-    return el('div', { className: 'settings-grid' }, group('偏好与设备', ...deviceRows), group('数据与版本', ...dataRows));
+    const policy = window.RemoteToolPolicy;
+    const rows = Object.entries(page.data.device.tool_policy || {}).filter(([tool]) => TOOLS[tool]).map(([tool, item]) => {
+      const label = TOOLS[tool] + ' · ' + policy.states[item.state];
+      const choices = seg(TOOLS[tool] + '使用方式', Object.entries(policy.modes), item.mode, async value => {
+        if (item.mode === value) return;
+        if (!page.usable()) return page.toast('请先连接电脑');
+        const buttons = choices.querySelectorAll('button');
+        buttons.forEach(b => { b.disabled = true; });
+        try {
+          const result = await api('api/computer', { id: newId(), action: 'settings_change', name: 'tool_' + tool, value });
+          if (result.tool_policy?.[tool]?.mode !== value) return page.toast('设置未保存，请更新电脑端和中转');
+          item.mode = value;
+          draw();
+          page.refresh().catch(() => {});
+        } catch {
+          page.toast('设置未保存，请检查连接并更新电脑端和中转');
+        } finally {
+          buttons.forEach(b => { b.disabled = false; });
+        }
+      });
+      return el('div', { className: 'setting-row policy-row' }, el('b', { textContent: label }), choices);
+    });
+    if (page.has('limit-handover')) {
+      const name = '额度用尽自动转交';
+      const toggle = seg(name, [[false, '关'], [true, '开']], !!page.data.device.limit_auto, async value => {
+        if (!page.usable()) return page.toast('请先连接电脑');
+        const buttons = toggle.querySelectorAll('button');
+        buttons.forEach(b => { b.disabled = true; });
+        try {
+          const result = await api('api/computer', { id: newId(), action: 'settings_change', name: 'limit_auto', value });
+          if (result.limit_auto !== value) return page.toast('设置未保存，请更新电脑端和中转');
+          page.data.device.limit_auto = value;
+          draw();
+          page.refresh().catch(() => {});
+        } catch { page.toast('设置未保存，请检查连接并更新电脑端和中转'); }
+        finally { buttons.forEach(b => { b.disabled = false; }); }
+      });
+      rows.unshift(el('div', { className: 'setting-row policy-row' }, el('b', { textContent: name }), toggle));
+    }
+    return el('div', { className: 'settings-grid' }, group('偏好与设备', ...deviceRows),
+      rows.length ? group('AI 工具使用方式', ...rows) : '', group('数据与版本', ...dataRows));
   }
   function draw() {
     const data = page.data, supported = page.has('work'), online = page.usable(), have = ensureCached(span);
     // asked anew when the tab is opened, and once a minute while it stays open; cached stats stay visible while refreshing
     const old = have ? (have.cached ? Infinity : Date.now() - have.at) : Infinity;
     if (expanded && supported && online && !asking && (old > 60000 || (wanted && old > 15000)) && Date.now() - tried > 8000) { load(span); return; }
-    const signature = JSON.stringify([expanded, Object.keys(expandedPools).filter(k => expandedPools[k]).sort(), span, metric, picked, pickedHour, have && have.at, have && have.cached, asking, failed, supported, online, data.device.version, data.device.newer, data.device.tools, data.device.quotas, Math.floor(Date.now() / 60000)]);
+    const signature = JSON.stringify([expanded, Object.keys(expandedPools).filter(k => expandedPools[k]).sort(), span, metric, picked, pickedHour, have && have.at, have && have.cached, asking, failed, supported, online, data.device.version, data.device.newer, data.device.tools, data.device.tool_policy, data.device.limit_auto, data.device.quotas, Math.floor(Date.now() / 60000)]);
     if (signature === drawn) return;
     drawn = signature;
     const parts = [quotas(), el('p', { className: 'settings-intro', textContent: '设备连接与个人偏好' }), settings()];

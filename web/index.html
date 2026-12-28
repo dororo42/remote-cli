@@ -22,6 +22,7 @@
   <script defer src="ui/reply-markdown.js"></script>
   <script defer src="files/vendor/katex.min.js"></script>
   <script defer src="ui/copy.js"></script>
+  <script defer src="ui/tool-policy.js"></script>
   <script defer src="ui/sheet.js"></script>
   <script defer src="ui/work.js"></script>
   <script defer src="files/transfers.js"></script>
@@ -119,6 +120,10 @@
           <ul class="cards" id="recent-list"></ul>
           <button type="button" id="more-recent" class="quiet wide" hidden>显示更多</button>
         </section>
+        <details id="orphan-tasks" hidden>
+          <summary id="orphan-label">历史子任务</summary>
+          <ul class="cards" id="orphan-list"></ul>
+        </details>
         <p id="nothing" hidden>没有符合筛选的对话或终端。</p>
         <div id="tasks-empty" class="blank" hidden><p>还没有对话</p><button type="button" class="solid" id="first-task">新建对话</button></div>
       </div>
@@ -138,7 +143,7 @@
       <section id="p-live" hidden><div class="section-head" data-fold="live" role="button" tabindex="0" aria-expanded="false"><h2>已打开</h2><p></p></div><ul class="cards"></ul></section>
       <section id="p-history" hidden>
         <div class="section-head" data-fold="history" role="button" tabindex="0" aria-expanded="false"><h2>历史对话</h2><p id="history-count"></p></div>
-        <input id="search" type="search" placeholder="搜索对话标题" aria-label="搜索历史对话" hidden>
+        <input id="search" type="search" placeholder="搜索对话标题" aria-label="搜索历史对话" autocomplete="off" autocapitalize="off" spellcheck="false" hidden>
         <ul class="cards"></ul>
         <button type="button" id="more-history" class="quiet wide" hidden>显示更多</button>
         <button type="button" id="hidden-history" class="quiet wide" hidden></button>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import * as act from './runtime/actions';
-import { bootstrapAuthFromHash, checkSession, fetchOverview, loginWithPassword, markTerminalsSeen, postDesktopMessage, terminalOp } from './runtime/api';
+import { API_BASE, bootstrapAuthFromHash, checkSession, fetchOverview, loginWithPassword, markTerminalsSeen, postDesktopMessage, terminalOp } from './runtime/api';
+import { getConsoleRpcHub } from './runtime/rpcTransport';
 import { chatOutbox } from './runtime/chatOutbox';
 import { normalizeMs } from './runtime/time';
 import { isEditing, modalOpen, useModal } from './runtime/useModal';
@@ -13,6 +14,7 @@ import {
   canRestart,
   canStop,
   canTakeOver,
+  promotionBlock,
   loadPinned,
   loadSeen,
   savePinned,
@@ -29,16 +31,17 @@ import { DiffView } from './components/DiffView';
 import { EndThreadsDialog } from './components/EndThreadsDialog';
 import { FilePreviewBody } from './components/FileExplorer';
 import { HandoffDialog } from './components/HandoffDialog';
+import { PromoteDialog } from './components/PromoteDialog';
 import { Home, type HomeView } from './components/Home';
 import { Inspector, type InspectorTab } from './components/Inspector';
-import { NewThread } from './components/NewThread';
+import { NewThread, type NewThreadDraft } from './components/NewThread';
 import { SettingsDialog } from './components/SettingsDialog';
 import { Sidebar, type SideGroupMode, type SideNavSection } from './components/Sidebar';
 import { SharedTooltipHost } from './components/SharedTooltip';
 import { TeamView } from './components/TeamView';
 import { TerminalPanel } from './components/TerminalPanel';
 import { ThreadView } from './components/ThreadView';
-import { notifyShellPagePainted, registerSwapSafetyProbe } from './runtime/uiPrimitives';
+import { consoleDraftStore, notifyShellPagePainted, registerSwapSafetyProbe } from './runtime/uiPrimitives';
 
 /** What the middle of the window shows. */
 type Center =
@@ -67,6 +70,7 @@ export function App() {
   const [seen, setSeen] = useState<Record<string, number>>(loadSeen);
   const [pinned, setPinned] = useState<Record<string, boolean>>(loadPinned);
 
+  const newDraft = useRef<NewThreadDraft | null>(null);
   const [center, setCenter] = useState<Center>({ kind: 'home' });
   const [homeView, setHomeView] = useState<HomeView>('all');
   const [autoCount, setAutoCount] = useState(0);
@@ -97,6 +101,7 @@ export function App() {
 
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [handoff, setHandoff] = useState('');
+  const [promote, setPromote] = useState<{ key: string; terminal: string } | null>(null);
   const [settings, setSettings] = useState(false);
   const [palette, setPalette] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -107,11 +112,17 @@ export function App() {
   const [skin, setSkin] = useState(initialSkin);
   const [changesRefreshNonce, setChangesRefreshNonce] = useState(0);
   const [dismissedTabs, setDismissedTabs] = useState<Record<string, boolean>>({});
+  const [syncHealth, setSyncHealth] = useState<{ lastSyncAt: number; reconnectCount: number; lastError: string }>({
+    lastSyncAt: 0,
+    reconnectCount: 0,
+    lastError: '',
+  });
   const composerDirtyRef = useRef(false);
 
   const rev = useRef(0);
   const wake = useRef<() => void>(() => {});
   const ackedRef = useRef<Map<string, number>>(new Map());
+  const earlyOverviewRef = useRef<Promise<any> | null>(null);
   const refresh = useCallback(() => wake.current(), []);
 
   // ---- appearance
@@ -132,38 +143,90 @@ export function App() {
   // ---- signing in (#t=<ticket> from the desktop window, #p=<password> from a scanned link)
   useEffect(() => {
     (async () => {
+      const hasHashAuth = /(?:^#|&)(?:p|t)=/.test(location.hash || '');
       try {
         await bootstrapAuthFromHash();
       } catch (e: any) {
         setLoginError(e?.message || '自动登录失败');
       }
+      // Overlap initial overview fetch with session check on normal reloads to eliminate a cold-start RTT.
+      const speculative = !hasHashAuth ? fetchOverview(0, 0).catch(() => null) : null;
+      if (speculative) earlyOverviewRef.current = speculative;
       try {
-        setSignedIn(!!(await checkSession()).signed_in);
+        const ok = !!(await checkSession()).signed_in;
+        if (!ok) earlyOverviewRef.current = null;
+        setSignedIn(ok);
       } catch {
+        earlyOverviewRef.current = null;
         setSignedIn(false);
       }
     })();
   }, []);
 
-  // ---- the computer's list, long-polled by revision
+  // ---- the computer's list, long-polled by revision with exponential backoff & instant online/visibility wakeup
   useEffect(() => {
     if (!signedIn) return;
     let alive = true;
     let abort: AbortController | null = null;
-    wake.current = () => {
-      rev.current = 0;
+    let retryWake: (() => void) | null = null;
+    let consecutiveFailures = 0;
+    let wasDisconnected = false;
+
+    const triggerNow = (resetRev = true) => {
+      if (resetRev) rev.current = 0;
+      if (wasDisconnected || retryWake) getConsoleRpcHub(API_BASE).kickReconnect();
       abort?.abort();
+      if (retryWake) {
+        const fn = retryWake;
+        retryWake = null;
+        fn();
+      }
     };
+
+    wake.current = () => triggerNow(true);
     (window as any).RemoteAiConsoleRefresh = wake.current;
+
+    const onOnline = () => {
+      if (!alive) return;
+      consecutiveFailures = 0;
+      getConsoleRpcHub(API_BASE).kickReconnect();
+      triggerNow(true);
+    };
+    const onVisible = () => {
+      if (!alive || document.hidden) return;
+      if (wasDisconnected || retryWake) {
+        consecutiveFailures = 0;
+        triggerNow(true);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
+
     (async () => {
       while (alive) {
         abort = new AbortController();
         try {
-          const snap = await fetchOverview(rev.current, rev.current > 0 ? 20 : 0, abort.signal);
+          const early = earlyOverviewRef.current;
+          earlyOverviewRef.current = null;
+          const snap = (early && (await early)) || (await fetchOverview(rev.current, rev.current > 0 ? 20 : 0, abort.signal));
           if (!alive) return;
+          const recovered = wasDisconnected;
+          wasDisconnected = false;
+          consecutiveFailures = 0;
           setConnected(true);
+          setSyncHealth((prev) => ({
+            lastSyncAt: Date.now(),
+            reconnectCount: recovered ? prev.reconnectCount + 1 : prev.reconnectCount,
+            lastError: '',
+          }));
           if (typeof snap.rev === 'number' && snap.rev > 0) rev.current = snap.rev;
-          if (!snap.unchanged && snap.device) {
+          if (snap.unchanged) {
+            if (typeof snap.online === 'boolean') {
+              const nextOnline = snap.online;
+              setDevice((prev) => (prev && prev.online !== nextOnline ? { ...prev, online: nextOnline } : prev));
+            }
+          } else if (snap.device) {
+            chatOutbox.connect(snap.device.environment_id || '');
             setDevice(snap.device);
             setTerminals(snap.terminals || []);
             setRecords(snap.sessions || []);
@@ -180,15 +243,38 @@ export function App() {
           if (!alive) return;
           if (err?.name === 'AbortError') continue;
           if (err?.status === 401) return setSignedIn(false);
+          wasDisconnected = true;
+          consecutiveFailures += 1;
           setConnected(false);
+          setSyncHealth((prev) => ({
+            ...prev,
+            lastError: String(err?.message || '网络连接中断'),
+          }));
           rev.current = 0;
-          await new Promise((r) => window.setTimeout(r, 2000));
+          const baseDelay = document.hidden
+            ? 8000
+            : Math.min(10000, 1000 * Math.pow(2, Math.min(3, consecutiveFailures - 1)));
+          const jitter = Math.round(baseDelay * (0.85 + Math.random() * 0.3));
+          await new Promise<void>((resolve) => {
+            const timer = window.setTimeout(() => {
+              if (retryWake === wakeNow) retryWake = null;
+              resolve();
+            }, jitter);
+            const wakeNow = () => {
+              window.clearTimeout(timer);
+              resolve();
+            };
+            retryWake = wakeNow;
+          });
         }
       }
     })();
     return () => {
       alive = false;
       abort?.abort();
+      retryWake?.();
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
       delete (window as any).RemoteAiConsoleRefresh;
     };
   }, [signedIn]);
@@ -218,6 +304,31 @@ export function App() {
   const current = center.kind === 'thread' ? findThread(sel.key, sel.terminal) : null;
   const splitThread = split && current ? findThread(split, split.startsWith('t:') ? split.slice(2) : '') : null;
 
+  const followReplacement = (key: string, old: string, terminal: string, isSplit: boolean) => {
+    const next = `rcli-draft:t:${terminal}`;
+    const draft = consoleDraftStore.get(`rcli-draft:${key}`);
+    if (draft) consoleDraftStore.set(next, draft);
+    const files = `rcli-draft:t:${old}:attachments`;
+    if (consoleDraftStore.get(files)) {
+      consoleDraftStore.set(`${next}:attachments`, consoleDraftStore.get(files));
+      consoleDraftStore.set(files, '');
+    }
+    if (isSplit) setSplit(`t:${terminal}`);
+    else setSel({ key: `t:${terminal}`, terminal });
+  };
+  // A successful replacement can arrive in an overview after the originating request timed out.
+  const lastSplit = useRef({ key: '', terminal: '' });
+  useEffect(() => {
+    if (center.kind !== 'thread') return;
+    if (splitThread) lastSplit.current = { key: split, terminal: splitThread.terminal?.id || '' };
+    for (const target of terminals) {
+      if (!target.replaces || target.state === 'closed') continue;
+      if (target.replaces === sel.terminal) followReplacement(sel.key, sel.terminal, target.id, false);
+      if (split && lastSplit.current.key === split && target.replaces === lastSplit.current.terminal)
+        followReplacement(split, target.replaces, target.id, true);
+    }
+  }, [terminals, sel.terminal, split, center.kind]);
+
   // a conversation that got its name (or moved to another terminal) is followed under its new key
   useEffect(() => {
     if (current && current.key !== sel.key) setSel({ key: current.key, terminal: current.terminal?.id || '' });
@@ -225,23 +336,22 @@ export function App() {
 
   // Flush stacked pending messages as one merged prompt whenever any chat thread becomes idle (even in background).
   useEffect(() => {
+    if (!signedIn || !connected || !device?.online || !device.enabled) return;
+    chatOutbox.restore(model.all);
     const flushIdle = () => {
       for (const t of model.all) {
-        if (t.runtime !== 'chat' || !t.terminal || t.terminal.state !== 'running') continue;
-        if (t.busy || t.needs === 'confirm') continue;
-        if (t.terminal.phase && t.terminal.phase !== 'idle' && t.terminal.phase !== 'done') continue;
-        if (!chatOutbox.hasWaiting(t.terminal.id)) continue;
+        if (!t.terminal || !chatOutbox.hasWaiting(t.terminal.id) || !chatOutbox.idle(t)) continue;
         chatOutbox
-          .flush(t, ['waiting'])
+          .flush(t)
           .then((flushed) => {
             if (flushed) refresh();
           })
-          .catch(() => {});
+          .catch((err) => say(err?.message || '待发消息未能发出', true));
       }
     };
     flushIdle();
     return chatOutbox.subscribe(flushIdle);
-  }, [model.all, refresh]);
+  }, [model.all, refresh, signedIn, connected, device?.online, device?.enabled]);
 
   const project =
     browse ||
@@ -416,12 +526,12 @@ export function App() {
   };
   const newThread = (dir?: string) => {
     setBrowse('');
-    setCenter({ kind: 'new', dir: dir ?? current?.project ?? '', together: false });
+    setCenter({ kind: 'new', dir: dir ?? newDraft.current?.dir ?? current?.project ?? '', together: false });
     setNarrowList(false);
   };
   const newTeam = (dir?: string) => {
     setBrowse('');
-    setCenter({ kind: 'new', dir: dir ?? current?.project ?? '', together: true });
+    setCenter({ kind: 'new', dir: dir ?? newDraft.current?.dir ?? current?.project ?? '', together: true });
     setNarrowList(false);
   };
   const openTeam = (card: TeamCardEntry | string) => {
@@ -460,6 +570,8 @@ export function App() {
     refresh();
   };
 
+  const collaborate = (t: Thread) => t.team ? openTeam(t.team) :
+    setPromote({ key: t.key, terminal: t.terminal?.id || '' });
   const threadMenu = (t: Thread): MenuItem[] => {
     const many = model.all.filter((x) => picked[x.key]);
     if (many.length > 1 && picked[t.key]) return manyMenu(many);
@@ -471,7 +583,8 @@ export function App() {
     const archive = canArchive(t);
     const items: MenuItem[] = [{ label: '打开', run: () => open(t) }];
     if (current && current.key !== t.key) items.push({ label: '在右侧分屏打开', run: () => setSplit(t.key) });
-    items.push(SEP, { label: t.team ? '在协作中换 AI…' : '转发给其他对话…', disabled: handOff.ok ? false : handOff.why, run: () => setHandoff(t.key) });
+    items.push(SEP, { label: t.team ? '查看协作任务' : '转为协作…', disabled: !t.team && (promotionBlock(t, device) || false), run: () => collaborate(t) },
+      { label: t.team ? '在协作中换 AI…' : '转发给其他对话…', disabled: handOff.ok ? false : handOff.why, run: () => setHandoff(t.key) });
     if (t.runtime === 'chat' || t.runtime === 'screen') {
       items.push({
         label: '重启对话',
@@ -795,7 +908,7 @@ export function App() {
     (window as any).RemoteAiConsoleIdle = () => {
       if (!signedIn || !connected || adding || endingBatch || document.querySelector('[data-console-idle="busy"]') ||
           chatOutbox.items.some((item) => item.state === 'waiting' || item.state === 'sending')) return 'busy';
-      if (chatOutbox.items.length || split || termOpen || drawer || browse || inspectorTab !== 'changes' ||
+      if (newDraft.current || chatOutbox.items.length || split || termOpen || drawer || browse || inspectorTab !== 'changes' ||
           menu || sideSelect || Object.keys(picked).length || modalOpen() ||
           document.querySelector('iframe, [data-console-idle="keep"]')) return 'keep';
       if (center.kind === 'home' && homeView === 'all') return 'home';
@@ -809,6 +922,7 @@ export function App() {
     return registerSwapSafetyProbe(() => {
       const reasons: Array<'unsent_draft' | 'active_upload' | 'open_modal' | 'active_dictation'> = [];
       if (composerDirtyRef.current) reasons.push('unsent_draft');
+      if (document.querySelector('.files-panel[data-console-idle="busy"], .file-progress')) reasons.push('active_upload');
       if (modalOpen()) reasons.push('open_modal');
       return { safe: reasons.length === 0, reasons };
     });
@@ -827,56 +941,55 @@ export function App() {
     open(activePool[nextIdx]);
   };
 
-  useEffect(() => {
-    const cycleWorkspaceRegion = (reverse: boolean) => {
+  const keyHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyHandlerRef.current = (e: KeyboardEvent) => {
+    if (!signedIn || e.defaultPrevented || e.isComposing || menu || modalOpen()) return;
+    if (e.key === 'F6') {
+      e.preventDefault();
       const regions = Array.from(document.querySelectorAll<HTMLElement>('[data-focus-region]')).filter((el) => el.getClientRects().length);
       if (regions.length === 0) return;
       const active = document.activeElement as HTMLElement | null;
       const curIdx = active ? regions.findIndex((r) => r.contains(active)) : -1;
-      const nextIdx = curIdx < 0 ? 0 : (curIdx + (reverse ? -1 : 1) + regions.length) % regions.length;
+      const nextIdx = curIdx < 0 ? 0 : (curIdx + (e.shiftKey ? -1 : 1) + regions.length) % regions.length;
       const targetRegion = regions[nextIdx];
       const focusable = targetRegion.querySelector<HTMLElement>('[data-composer-input="1"]:enabled') ||
         Array.from(targetRegion.querySelectorAll<HTMLElement>('input:enabled, textarea:enabled, button:enabled'))
           .find((el) => el.getClientRects().length) || targetRegion;
       focusable.focus();
-    };
-
-    const onKey = (e: KeyboardEvent) => {
-      if (!signedIn || e.defaultPrevented || e.isComposing || menu || modalOpen()) return;
-      if (e.key === 'F6') {
+      return;
+    }
+    if (isEditing(e.target) && !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) return;
+    if (e.key === 'Escape') {
+      if (sideSelect || Object.keys(picked).length > 0) {
         e.preventDefault();
-        cycleWorkspaceRegion(e.shiftKey);
+        setSideSelect(false);
+        setPicked({});
         return;
       }
-      if (isEditing(e.target) && !((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) return;
-      if (e.key === 'Escape') {
-        if (sideSelect || Object.keys(picked).length > 0) {
-          e.preventDefault();
-          setSideSelect(false);
-          setPicked({});
-          return;
-        }
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (e.key === '[') {
+        e.preventDefault();
+        stepActiveThread(-1);
+      } else if (e.key === ']') {
+        e.preventDefault();
+        stepActiveThread(1);
       }
-      if (e.altKey && !e.ctrlKey && !e.metaKey) {
-        if (e.key === '[') {
-          e.preventDefault();
-          stepActiveThread(-1);
-        } else if (e.key === ']') {
-          e.preventDefault();
-          stepActiveThread(1);
-        }
-        return;
-      }
-      if (!(e.ctrlKey || e.metaKey)) return;
-      const k = e.key.toLowerCase();
-      if (k === 'k') setPalette((v) => !v);
-      else if (k === 'n') newThread();
-      else if (k === 'j') setTermOpen((v) => !v);
-      else if (k === 'b') toggleInspector();
-      else if (k === '0') goHome();
-      else return;
-      e.preventDefault();
-    };
+      return;
+    }
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const k = e.key.toLowerCase();
+    if (k === 'k') setPalette((v) => !v);
+    else if (k === 'n') newThread();
+    else if (k === 'j') setTermOpen((v) => !v);
+    else if (k === 'b') toggleInspector();
+    else if (k === '0') goHome();
+    else return;
+    e.preventDefault();
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => keyHandlerRef.current(e);
 
     // A control that vanishes while it has the focus (an answered question, a closed panel) leaves it to the message
     // box. Leaving the box by a press on a message does not: taking the focus back would clear the selection just
@@ -899,18 +1012,27 @@ export function App() {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('focusout', onFocusOut);
     };
-  });
+  }, []);
 
   const dragWidth = (e: MouseEvent, side: 'left' | 'right') => {
     e.preventDefault();
     const x0 = e.clientX;
     const w0 = side === 'left' ? sideWidth : inspWidth;
     let w = w0;
-    const move = (ev: MouseEvent) => {
-      w = side === 'left' ? Math.max(220, Math.min(420, w0 + ev.clientX - x0)) : Math.max(300, Math.min(720, w0 + x0 - ev.clientX));
+    let rafId = 0;
+    const commit = () => {
+      rafId = 0;
       (side === 'left' ? setSideWidth : setInspWidth)(w);
     };
+    const move = (ev: MouseEvent) => {
+      w = side === 'left' ? Math.max(220, Math.min(420, w0 + ev.clientX - x0)) : Math.max(300, Math.min(720, w0 + x0 - ev.clientX));
+      if (!rafId) rafId = window.requestAnimationFrame(commit);
+    };
     const up = () => {
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        commit();
+      }
       window.removeEventListener('mousemove', move);
       window.removeEventListener('mouseup', up);
       try {
@@ -961,10 +1083,9 @@ export function App() {
   }
 
   const handoffThread = handoff ? model.byKey.get(handoff) || null : null;
+  const promotionThread = promote && findThread(promote.key, promote.terminal);
   const threadView = (t: Thread, isSplit: boolean) => {
-    const childTasks = t.terminal
-      ? model.all.filter((x) => x.terminal?.parent && x.terminal.parent === t.terminal!.id)
-      : [];
+    const childTasks = [...model.byKey.values()].filter((x) => x.parentThread === t);
     return (
       <ThreadView
         key={isSplit ? `split:${t.key}` : t.key}
@@ -980,6 +1101,7 @@ export function App() {
         onDraftDirtyChange={isSplit ? undefined : (dirty) => { composerDirtyRef.current = dirty; }}
         onTurnSettled={() => setChangesRefreshNonce((n) => n + 1)}
         onMenu={(e) => showMenu(threadMenu(t), e)}
+        onCollaborate={t.team || !promotionBlock(t, device) ? () => collaborate(t) : undefined}
         onReopen={(to) => reopenThread(t, to)}
         onRestart={() => restartThread(t)}
         onTakeOver={async (text) => openTerminal(await act.takeOver(t, text, features))}
@@ -989,15 +1111,18 @@ export function App() {
           openTerminal(terminal);
           say('已切换 AI 继续');
         }}
-        onOpenTerminal={openTerminal}
+        onOpenTerminal={(id) => {
+          const target = model.byKey.get(id) || model.byTerminal.get(id);
+          if (target) open(target);
+          else openTerminal(id);
+        }}
         onOpenFiles={() => showInspector('files', isSplit ? t.project : '')}
         onToggleInspector={toggleInspector}
         onToggleTerminal={() => setTermOpen((v) => !v)}
         onCloseSplit={() => setSplit('')}
         onChanged={refresh}
         onModelReplacement={(terminal) => {
-          if (isSplit) setSplit(`t:${terminal}`);
-          else setSel({ key: `t:${terminal}`, terminal });
+          followReplacement(t.key, t.terminal?.id || '', terminal, isSplit);
           refresh();
         }}
       />
@@ -1018,10 +1143,11 @@ export function App() {
   } else if (center.kind === 'new') {
     middle = (
       <NewThread
+        draft={newDraft}
+        onBack={goHome}
         device={device}
         dir={center.dir}
         initialTogether={center.together}
-        onCancel={goHome}
         onAddProject={addProject}
         onStarted={openTerminal}
         onTeamStarted={(id) => (openTeam(id), refresh())}
@@ -1205,7 +1331,7 @@ export function App() {
                       <button
                         type="button"
                         class="as-tab-btn"
-                        onClick={() => open(t)}
+                        onClick={() => open(model.byKey.get(t.waitingTask || '') || t)}
                         onAuxClick={(e) => {
                           if ((e as MouseEvent).button === 1) {
                             e.preventDefault();
@@ -1361,6 +1487,8 @@ export function App() {
       )}
 
       {menu && <ContextMenu {...menu} onClose={() => setMenu(null)} />}
+      {promotionThread && <PromoteDialog from={promotionThread} device={device} onClose={() => setPromote(null)}
+        onStarted={id => { setPromote(null); openTeam(id); refresh(); }} />}
       {handoffThread && (
         <HandoffDialog
           from={handoffThread}
@@ -1374,7 +1502,7 @@ export function App() {
           }}
         />
       )}
-      {settings && <SettingsDialog device={device} skin={skin} onSkin={setSkin} onToast={say} onClose={() => setSettings(false)} />}
+      {settings && <SettingsDialog onRefresh={refresh} device={device} skin={skin} syncHealth={syncHealth} onSkin={setSkin} onToast={say} onClose={() => setSettings(false)} />}
       {palette && (
         <CommandPalette
           model={model}

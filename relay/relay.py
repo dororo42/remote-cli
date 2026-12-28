@@ -8,6 +8,7 @@ import contextlib
 import base64
 import binascii
 import copy
+import gzip
 import json
 import os
 import re
@@ -84,6 +85,14 @@ _session_re = {
     "copilot": _safe_session,
 }
 SESSION_TOOLS = ("claude", "codex", "agy", "gemini", "opencode", "cursor", "qoder", "cline", "pi", "omp", "kiro", "copilot")
+SESSION_TOOLS_SET = frozenset(SESSION_TOOLS)
+_COMPACT_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+_QUOTA_NAME_RE = re.compile(r"[a-z0-9_]{1,32}")
+_BALANCE_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_UNIT_RE = re.compile(r"(?:[A-Z]{2,8}|%)")
+_CREDITS_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_PARENT_RE = re.compile(r"[a-f0-9]{32}")
+_TASK_RE = re.compile(r"[a-f0-9]{8}")
 
 
 def session_id_ok(tool, session):
@@ -126,6 +135,14 @@ def _words(text, most=8000, allow_empty=False):
 QUOTA_TOOLS = ("claude", "codex", "agy", "gemini", "copilot", "cursor", "opencode")
 
 
+def _tool_policy(items):
+    if not isinstance(items, dict):
+        return {}
+    return {key: {"mode": value["mode"], "state": value["state"]} for key, value in items.items()
+            if key in SESSION_TOOLS and isinstance(value, dict) and value.get("mode") in ("auto", "manual", "off")
+            and value.get("state") in ("missing", "signed_out", "ready")}
+
+
 def _quotas(items):
     """How much of each tool's usage limits the computer's owner has used, as the computer read it from the tools
     (agent-windows/Quotas.cs): per tool, each window's share used (0..100) and when it starts anew; or why it is not
@@ -136,7 +153,7 @@ def _quotas(items):
             continue
         windows = []
         for w in (item.get("windows") if isinstance(item.get("windows"), list) else [])[:8]:
-            if not (isinstance(w, dict) and isinstance(w.get("name"), str) and re.fullmatch(r"[a-z0-9_]{1,32}", w["name"])
+            if not (isinstance(w, dict) and isinstance(w.get("name"), str) and _QUOTA_NAME_RE.fullmatch(w["name"])
                     and type(w.get("used")) in (int, float) and 0 <= w["used"] <= 100):
                 continue
             entry = {"name": w["name"], "used": float(w["used"]), "resets": w["resets"] if type(w.get("resets")) is int and w["resets"] >= 0 else 0}
@@ -150,13 +167,13 @@ def _quotas(items):
             if billing.get("type") == "api":
                 reading["billing"] = {"type": "api"}
                 unit = billing.get("unit")
-                if (isinstance(balance, str) and len(balance) <= 32 and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", balance)
-                        and isinstance(unit, str) and re.fullmatch(r"(?:[A-Z]{2,8}|%)", unit)):
+                if (isinstance(balance, str) and len(balance) <= 32 and _BALANCE_RE.fullmatch(balance)
+                        and isinstance(unit, str) and _UNIT_RE.fullmatch(unit)):
                     reading["billing"].update(balance=balance, unit=unit)
             elif billing.get("type") == "credits":
                 if billing.get("unlimited") is True:
                     reading["billing"] = {"type": "credits", "unlimited": True}
-                elif isinstance(balance, str) and len(balance) <= 24 and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", balance):
+                elif isinstance(balance, str) and len(balance) <= 24 and _CREDITS_RE.fullmatch(balance):
                     reading["billing"] = {"type": "credits", "balance": balance}
         kept.append(reading)
     return kept
@@ -359,18 +376,77 @@ def _trim(term):
     return drop > 0
 
 
+_THREAD_ID_RE = re.compile(r"^[a-z0-9_-]{1,20}:[a-zA-Z0-9._:-]{4,128}$")
+
+
+def _thread_id(value):
+    if not isinstance(value, str):
+        return ""
+    clean = value.strip()
+    if len(clean) > 160 or not _THREAD_ID_RE.fullmatch(clean):
+        return ""
+    tool, _, sid = clean.partition(":")
+    return tool.lower() + ":" + sid.lower()
+
+
+def _chain(items):
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items[:16]:
+        if not isinstance(item, dict):
+            continue
+        tool = item.get("tool")
+        if not isinstance(tool, str) or tool not in LABELS:
+            continue
+        row = {"tool": tool}
+        model = item.get("model")
+        if isinstance(model, str) and model.strip() and _model.fullmatch(model.strip()):
+            row["model"] = model.strip()
+        out.append(row)
+    return out
+
+
+def _superseded_set(items):
+    out = set()
+    if not isinstance(items, list):
+        return out
+    for raw in items[:400]:
+        tid = _thread_id(raw)
+        if tid:
+            tool, _, sid = tid.partition(":")
+            out.add((tool, sid))
+    return out
+
+
 def _single(state):
     """A conversation is listed once among the terminals. A terminal that runs it replaces the ended ones that
-    showed it before; of several ended ones the last that printed anything stays. Returns whether any went."""
+    showed it before (both same-tool session and cross-AI handover `thread_id`); of several ended ones the last
+    that printed anything stays. Returns whether any went."""
     best = {}
     for term in state["threads"].values():
-        if term.get("session") and term["state"] != "starting":
-            rank = (term["state"] == "running", term.get("seq", 0) > 0, term["created"])
-            key = (term["tool"], term["session"])
+        if term["state"] == "starting":
+            continue
+        rank = (term["state"] == "running", term.get("seq", 0) > 0, term["created"])
+        keys = []
+        if term.get("session"):
+            keys.append(("s", term["tool"], term["session"].lower()))
+        if term.get("thread_id"):
+            keys.append(("t", term["thread_id"].lower()))
+        for key in keys:
             if key not in best or rank > best[key][0]:
                 best[key] = (rank, term["id"])
-    gone = [term["id"] for term in state["threads"].values()
-            if term.get("session") and term["state"] == "closed" and best[(term["tool"], term["session"])][1] != term["id"]]
+    gone = []
+    for term in state["threads"].values():
+        if term["state"] != "closed":
+            continue
+        keys = []
+        if term.get("session"):
+            keys.append(("s", term["tool"], term["session"].lower()))
+        if term.get("thread_id"):
+            keys.append(("t", term["thread_id"].lower()))
+        if any(key in best and best[key][1] != term["id"] for key in keys):
+            gone.append(term["id"])
     for key in gone:
         del state["threads"][key]
     return bool(gone)
@@ -505,7 +581,8 @@ def _public_session(session, terminal=""):
 
 
 UPLOAD_ACTIONS = ("file_upload_start", "file_upload_chunk", "file_upload_finish", "file_upload_cancel")
-FILE_ACTIONS = ("file_list", "file_read", "file_find") + UPLOAD_ACTIONS
+MANAGE_ACTIONS = ("file_copy", "file_move", "file_mkdir", "file_recycle")
+FILE_ACTIONS = ("file_list", "file_read", "file_find") + UPLOAD_ACTIONS + MANAGE_ACTIONS
 FILE_SECONDS = 25
 WAKE_SECONDS = 85       # a message that is handed to a conversation where it sits idle takes a short run of its tool on the computer
 _ROUTE_URL = re.compile(r"^https?://[^/\s]+(?:/c/[a-f0-9]{20})?$")
@@ -566,7 +643,92 @@ CHAT_FEATURES = {
     "pi": "chat-pi",
     "omp": "chat-omp",
 }
-CHAT_ACTIONS = ("say", "stop", "answer", "close", "rename")
+ALLOWED_FEATURES = frozenset(
+    (
+        "codex-fork", "codex-takeover", "terminal-exit", "files", "file-upload", "file-manage",
+        "attachments", "file-attachments", "update", "peek", "organize", "settings", "routes",
+        "git", "worktree", "reach", "marks", "delete", "projects", "end", "outbox", "work",
+        "chains", "brief", "schedule-days", "codex-desktop-control", "agy-desktop-control",
+        "chat", "chat-params", "osc-7501", "teams", "teams-v2", "teams-models", "teams-grouped",
+        "teams-roster", "teams-effort", "teams-flex-rounds", "teams-panel", "teams-promote",
+        "chat-model", "chat-empty", "handover", "reopen", "file-find", "tasks", "tool-policy", "limit-handover", "task-links",
+    )
+    + tuple(CHAT_FEATURES.values())
+    + tuple(tool + "-desktop-open" for tool in DESKTOP_TOOLS)
+    + tuple(tool + "-team" for tool in TEAM_TOOLS)
+)
+CHAT_ACTIONS = ("say", "stop", "answer", "close", "rename", "limit")
+
+
+def _child(raw, tool, features):
+    if 'task-links' not in features or not isinstance(raw, dict):
+        return None
+    task = raw.get('task_id')
+    state = raw.get('state')
+    if not isinstance(task, str) or not (_TASK_RE.fullmatch(task) or session_id_ok(tool, task)):
+        return None
+    if state not in ('running', 'queued', 'waiting', 'completed', 'failed', 'cancelled', 'history', 'interrupted'):
+        return None
+    link = dict(task_id=task, state=state)
+    parent = raw.get('parent_tool')
+    if isinstance(parent, str) and parent in SESSION_TOOLS_SET and session_id_ok(parent, raw.get('parent_session')):
+        link.update(parent_tool=parent, parent_session=raw['parent_session'])
+    for field, length in (('title', 80), ('said', 200)):
+        if isinstance(raw.get(field), str):
+            link[field] = raw[field][:length]
+    for field in ('started', 'ended'):
+        if type(raw.get(field)) in (float, int) and 0 <= raw[field] < 10**15:
+            link[field] = int(raw[field])
+    return link
+
+
+def _limit(item, term, features):
+    raw = item.get('limit')
+    if ('limit-handover' not in features or not isinstance(raw, dict) or term.get('state') != 'running'
+            or not term.get('dir') or term.get('team') or term.get('parent') or term.get('task')
+            or raw.get('tool') != term.get('tool') or raw.get('state') not in ('paused', 'waiting', 'switching', 'failed')
+            or not isinstance(raw.get('run'), str) or not _terminal.fullmatch(raw['run'])):
+        return None
+    def name(key):
+        value = raw.get(key)
+        return value if isinstance(value, str) and value in CHAT_TOOLS else ''
+    def number(key, maximum):
+        value = raw.get(key)
+        return value if type(value) is int and 0 < value <= maximum else 0
+    remaining = raw.get('remaining')
+    if type(remaining) not in (int, float) or not 0 < remaining <= 100:
+        remaining = 0
+    return dict(tool=term['tool'], run=raw['run'], state=raw['state'], suggest=name('suggest') if remaining else '', target=name('target'),
+                resets=number('resets', 9999999999), remaining=remaining, auto=raw.get('auto') is True,
+                error=raw['error'][:120] if isinstance(raw.get('error'), str) else '')
+
+
+def _limit_choice(payload, term, device):
+    limit = term.get('limit') or {}
+    choice = payload.get('choice')
+    if ('limit-handover' not in device['features'] or limit.get('state') not in ('paused', 'waiting', 'failed')
+            or limit.get('run') != payload.get('run') or term.get('status') != 'idle'
+            or term.get('team') or term.get('task') or term.get('parent') or not term.get('dir')):
+        raise RemoteError('对话已变更，请刷新后重试')
+    keys = {'action', 'id', 'terminal', 'choice', 'run'}
+    if choice == 'switch':
+        keys.update(('tool', 'model', 'effort'))
+        tool = payload.get('tool')
+        if (not isinstance(tool, str) or tool not in CHAT_TOOLS or tool not in device['tools']
+                or tool == term['tool'] and (not payload.get('model') or payload['model'] == term.get('model'))
+                or CHAT_FEATURES.get(tool, 'chat') not in device['features']
+                or device.get('tool_policy', {}).get(tool, {}).get('mode') == 'off'):
+            raise RemoteError('请选择其他可用的 AI')
+        for key, pattern in (('model', _model), ('effort', _effort)):
+            value = payload.get(key, '')
+            if not isinstance(value, str) or value and not pattern.fullmatch(value):
+                raise RemoteError('请重新选择模型和思考深度')
+    elif choice == 'wait' and not limit.get('resets'):
+        raise RemoteError('重置时间未知，请手动继续')
+    elif choice not in ('wait', 'cancel') or choice == 'cancel' and limit['state'] != 'waiting':
+        raise RemoteError('请选择如何继续')
+    if set(payload) - keys:
+        raise RemoteError('转交选项无效')
 CHAT_DECISIONS = re.compile(r"^(allow|always|deny|choice:[0-9]{1,2})$")
 ATTACHMENT_PATH = re.compile(r'^\.remote-ai/attachments/[0-9]{8}-[0-9]{6}-[0-9a-f]{6}(?:\.(?:png|jpg|jpeg|webp|gif)|-[^<>:"/\\|?*\x00-\x1f\x7f-\x9f\u2028\u2029]{1,60}(?<![. ]))$')
 
@@ -698,6 +860,8 @@ class Relay:
         self._env_path = os.path.join(os.path.dirname(os.path.abspath(path)), "environment.json")
         self._device = {"seen": 0, "instance": "", "environment_id": self._load_environment_id(), "enabled": False, "workspaces": [], "tools": [], "projects": [], "candidates": [], "team_cards": [], "routes": []}
         self._sessions = []         # conversations saved on the computer, as its last report listed them
+        self._session_titles = {}   # session id -> title (rebuilt only when self._sessions changes)
+        self._last_attached = None  # last attached map pushed to sidebar_feed
         self._screens = {}          # terminal -> (instance, Screen): rebuilt from the kept output when it is missing
         self.command_hub = _rpc_v2.CommandOutputHub()
         self.sidebar_feed = _rpc_v2.SidebarFeed()
@@ -706,6 +870,8 @@ class Relay:
         self._viewers = 0           # open streams and sockets of readers (SSE, terminal WS, RPC WS)
         self._viewed = 0.0          # the time of a reader's last request, or of its last stream closing
         self._watch_seq = 0         # counts the moments someone began to look after nobody did
+        self._pruned_folder = False
+        self._overview_cache = None  # (list_rev, tick, seen, online, raw_bytes, gz_bytes)
 
     def _watching(self, now):
         """Whether a phone, page or console looks now. Called with self._lock held."""
@@ -986,15 +1152,20 @@ class Relay:
                 _write(file + ".tmp", _lines(output))
                 _replace(file + ".tmp", file)
                 self._logged[key] = [last, sum(len(c["data"]) for c in output)]
-        _write(self.path + ".tmp", json.dumps({"threads": {key: {k: v for k, v in term.items() if k not in ("output", "_asks_cache")} for key, term in state["threads"].items()}}, ensure_ascii=False))
+        _write(self.path + ".tmp", _COMPACT_ENCODER({"threads": {key: {k: v for k, v in term.items() if k not in ("output", "_asks_cache")} for key, term in state["threads"].items()}}))
         _replace(self.path + ".tmp", self.path)
-        for name in os.listdir(folder):
-            if name.endswith(".jsonl") and name[:-6] not in state["threads"]:
-                self._logged.pop(name[:-6], None)
-                try:
-                    os.remove(os.path.join(folder, name))
-                except OSError:
-                    pass
+        orphan_logged = [k for k in self._logged if k not in state["threads"]]
+        if not self._pruned_folder or orphan_logged:
+            self._pruned_folder = True
+            for k in orphan_logged:
+                self._logged.pop(k, None)
+            for name in os.listdir(folder):
+                if name.endswith(".jsonl") and name[:-6] not in state["threads"]:
+                    self._logged.pop(name[:-6], None)
+                    try:
+                        os.remove(os.path.join(folder, name))
+                    except OSError:
+                        pass
 
     def _state(self):
         if self._kept is None:
@@ -1042,6 +1213,12 @@ class Relay:
         term = {"id": key, "tool": tool, "dir": folder, "folder": apart, "title": item["title"].strip() if named else self._device.get("shell") or LABELS[tool] if tool == "shell" else LABELS[tool],
                 "session": session, "status": "", "created": created, "state": item["state"], "error": "", "seq": 0, "output": [], "size": 0, "cols": 80, "rows": 24,
                 "instance": instance, "previous": "", "history": False, "touched": True}
+        tid_val = _thread_id(item.get("thread_id"))
+        if tid_val:
+            term["thread_id"] = tid_val
+        chain_val = _chain(item.get("chain"))
+        if chain_val:
+            term["chain"] = chain_val
         if named:
             term["renamed"] = True
         if item.get("form") == "chat":
@@ -1105,8 +1282,11 @@ class Relay:
         if "reopen" not in self._device.get("features", []):
             raise RemoteError("电脑端版本不支持切换视图，请更新电脑端")
         restart = payload.get("restart") is True
-        tune = "model" in payload and "chat-model" in self._device.get("features", [])
+        replacing = payload.get("replace_empty") is True and "chat-empty" in self._device.get("features", [])
+        tune = "model" in payload and (replacing or "chat-model" in self._device.get("features", []))
         allowed = {"id", "action", "tool", "dir", "form", "reopen"}
+        if replacing and tune and not restart and folder:
+            allowed.add("replace_empty")
         if restart:
             allowed.add("restart")
         if tune:
@@ -1115,8 +1295,13 @@ class Relay:
         if set(payload) - allowed or tool not in valid_tools:
             raise RemoteError("重启对话的选项无效" if restart else "切换视图的选项无效")
         source = state["threads"].get(payload["reopen"]) if isinstance(payload["reopen"], str) else None
-        if not source or source["state"] not in ("starting", "running") or source["tool"] != tool or source["dir"] != folder:
+        if not source or source["state"] not in ("starting", "running") or (not replacing and source["tool"] != tool) or source["dir"] != folder:
             raise RemoteError("原对话已结束，请刷新后重试")
+        if replacing and (source.get("empty") is not True or source.get("parent") or source.get("task")):
+            raise RemoteError("原对话已变更，请刷新后重试")
+        if any(one["payload"].get("replace_empty") and one["payload"].get("reopen") == source["id"]
+               for one in self._pending.queued.values()):
+            raise RemoteError("正在切换，请稍后重试")
         if restart:
             if (source.get("form") == "chat") != chat:
                 raise RemoteError("重启对话需保持原有显示方式")
@@ -1125,8 +1310,8 @@ class Relay:
             if source.get("team"):
                 raise RemoteError("协作任务中的对话请在协作页重启成员")
             return source
-        if tune and (not chat or source.get("form") != "chat" or source.get("phase") in ("busy", "confirm", "starting")
-                     or source.get("status") in ("busy", "confirm", "starting")):
+        blocked = ("busy", "confirm") if replacing else ("busy", "confirm", "starting")
+        if tune and (not chat or source.get("form") != "chat" or source.get("phase") in blocked or source.get("status") in blocked):
             raise RemoteError("请等对话空闲后再切换模型")
         if not tune and (source.get("form") == "chat") == chat:
             raise RemoteError("这段对话已经是这种视图")
@@ -1149,13 +1334,15 @@ class Relay:
         if not isinstance(from_tool, str) or not isinstance(from_id, str) or not session_id_ok(from_tool, from_id):
             raise RemoteError("换 AI 的选项无效")
         saved = next((s for s in self._sessions if s["id"].lower() == from_id.lower() and s["tool"] == from_tool and s["dir"] == folder), None)
+        running = next((t for t in state["threads"].values()
+                        if t["state"] in ("starting", "running") and t["tool"] == from_tool
+                        and t["dir"] == folder and (t.get("session") or "").lower() == from_id.lower()), None)
+        if not saved and running and running.get("form") == "chat" and running.get("empty") is False:
+            saved = dict(running, id=from_id)
         if not saved:
             raise RemoteError("电脑上没有找到原来的对话，请刷新后重试")
         if saved.get("team"):
             raise RemoteError("协作任务中的对话请在协作里换 AI")
-        running = next((t for t in state["threads"].values()
-                        if t["state"] in ("starting", "running") and t["tool"] == from_tool
-                        and (t.get("session") or "").lower() == from_id.lower()), None)
         if running:
             if running.get("team"):
                 raise RemoteError("协作任务中的对话请在协作里换 AI")
@@ -1163,12 +1350,18 @@ class Relay:
                 raise RemoteError("对话正在执行或等待确认，请等这一轮结束或先停止")
         return saved, running
 
-    def _public(self, term):
+    def _public(self, term, session_titles=None):
         shown = {k: v for k, v in term.items() if k not in ("output", "instance", "size", "out_at", "touched", "calm_until", "modes", "modes_rest", "asking", "_asks_cache", "handed_from")}
         shown["team"] = term.get("team", "")
         # Until the owner names a terminal, it carries the name of the conversation it has open.
         if not term.get("renamed"):
-            shown["title"] = next((s["title"] for s in self._sessions if s["id"] == term.get("session")), term["title"])
+            sid = term.get("session")
+            if session_titles is not None:
+                shown["title"] = session_titles.get(sid, term["title"])
+            else:
+                shown["title"] = next((s["title"] for s in self._sessions if s["id"] == sid), term["title"])
+            if shown["title"].startswith(("【子任务结果】", "【子任务提问】", "【派工方补充】")):
+                shown["title"] = term["title"]
         return shown
 
     def _expire(self, now):
@@ -1176,6 +1369,15 @@ class Relay:
             op.update(state="error", error="桌面操作结果未知，请先检查电脑上的应用" if op["payload"]["action"] in DESKTOP_ACTIONS else "电脑未及时接收，操作没有执行，请重试")
             del self._pending.queued[op["id"]]
             term = self._kept["threads"].get(op["terminal"]) if self._kept else None
+            if term and op["payload"].get("replace_empty"):
+                op["error"] = "切换结果尚未确认，请刷新查看"
+                op["result"] = {"unconfirmed": True}
+                # Keep only the starting record for a late ack, outside the visible list and slot count.
+                op["expired_target"] = self._kept["threads"].pop(op["terminal"])
+                self._save(self._kept)
+                self._wake()
+                self._wake_ops()
+                continue
             if term:
                 term["error"] = op["error"]
                 if op["payload"]["action"] == "start":
@@ -1209,7 +1411,7 @@ class Relay:
             if deadline <= time.monotonic():
                 result.pop("tick", None)
                 return result
-            mark = (result["terminal"], result["device"]["online"], result["device"]["enabled"])
+            mark = (result["terminal"], result["device"])
             first = mark if first is None else first
             remaining = deadline - time.monotonic()
             tick = result.pop("tick")
@@ -1247,7 +1449,7 @@ class Relay:
         while True:
             result = self._overview(terminal, after, time.time(), recent_turns)
             tick = result.pop("tick")
-            mark = (result["terminal"], result["device"]["online"], result["device"]["enabled"])
+            mark = (result["terminal"], result["device"])
             now = time.monotonic()
             if result["chunks"] or result["reset"] or mark != sent or now - last >= beat:
                 sent, last, after = mark, now, result["after"]
@@ -1258,19 +1460,60 @@ class Relay:
                 return
             self._wait(tick, min(deadline - now, beat - (now - last)) + 0.01)
 
+    def overview_encoded(self, wait=0, rev=0, want_gzip=False, now=None):
+        """Returns pre-encoded (bytes, is_gzipped) for the list overview (`GET /api/terminal` without `terminal`).
+        Reuses a per-Relay single-entry cache keyed by `(list_rev, tick, seen, online)` so repeated viewer polls
+        on unchanged state avoid rebuilding dicts, JSON serialization and gzip compression."""
+        self.note_viewer(now)
+        deadline = time.monotonic() + min(max(wait, 0), 25)
+        while True:
+            ts = time.time() if now is None else now
+            if rev > 0:
+                with self._lock:
+                    current_rev = self._list_rev[0]
+                    online = ts - self._device["seen"] < 15
+                if current_rev == rev:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _COMPACT_ENCODER({"unchanged": True, "rev": current_rev, "online": online}).encode("utf-8"), False
+                    self._wait_list(current_rev, remaining)
+                    continue
+            with self._lock:
+                self._expire(ts)
+                state = self._state()
+                key = (self._list_rev[0], self._tick[0], self._device["seen"], ts - self._device["seen"] < 25)
+                cached = self._overview_cache
+                if cached is not None and cached[0] == key:
+                    raw, gz = cached[1], cached[2]
+                    if want_gzip and gz is not None:
+                        return gz, True
+                    return raw, False
+                payload = self._build_list_overview_locked(state, ts)
+            raw = _COMPACT_ENCODER(payload).encode("utf-8")
+            gz = gzip.compress(raw, 3, mtime=0) if len(raw) > 2048 else None
+            with self._lock:
+                self._overview_cache = (key, raw, gz)
+            if want_gzip and gz is not None:
+                return gz, True
+            return raw, False
+
+    def _build_list_overview_locked(self, state, now):
+        attached = {t.get("session"): t["id"] for t in state["threads"].values() if t["state"] in ("starting", "running")}
+        session_titles = self._session_titles
+        for gone in [key for key in self._screens if key not in state["threads"]]:
+            del self._screens[gone]
+        return {"rev": self._list_rev[0], "device": self._view(now), "terminals": sorted(
+            [dict(self._public(t, session_titles), said=self._said(t) if t["state"] == "running" else "",
+                  asks=self._question(t) if t["state"] == "running" and t.get("phase") == "confirm" else [])
+             for t in state["threads"].values()], key=lambda t: -t["created"]),
+            "sessions": [_public_session(s, attached.get(s["id"], "")) for s in self._sessions]}
+
     def _overview(self, terminal, after, now, recent_turns=False):
         with self._lock:
             self._expire(now)
             state = self._state()
             if not terminal:
-                attached = {t.get("session"): t["id"] for t in state["threads"].values() if t["state"] in ("starting", "running")}
-                for gone in [key for key in self._screens if key not in state["threads"]]:
-                    del self._screens[gone]
-                return {"rev": self._list_rev[0], "device": self._view(now), "terminals": sorted(
-                    [dict(self._public(t), said=self._said(t) if t["state"] == "running" else "",
-                          asks=self._question(t) if t["state"] == "running" and t.get("phase") == "confirm" else [])
-                     for t in state["threads"].values()], key=lambda t: -t["created"]),
-                    "sessions": [_public_session(s, attached.get(s["id"], "")) for s in self._sessions]}
+                return self._build_list_overview_locked(state, now)
             term = state["threads"].get(terminal)
             if not term:
                 raise RemoteError("终端已不存在")
@@ -1297,8 +1540,10 @@ class Relay:
                     break
             if lead and out:
                 out[0]["data"] = lead + out[0]["data"]
-            # A terminal's page needs to know only whether the computer is there; the lists of folders stay with the list.
-            return {"device": {"online": now - self._device["seen"] < 15, "enabled": self._device["enabled"], "shell": self._device.get("shell", "")}, "terminal": self._public(term), "chunks": out, "reset": reset,
+            device = {"online": now - self._device["seen"] < 15, "enabled": self._device["enabled"], "shell": self._device.get("shell", "")}
+            if term.get("limit"):
+                device["tool_policy"] = self._device.get("tool_policy", {})
+            return {"device": device, "terminal": self._public(term), "chunks": out, "reset": reset,
                     "after": out[-1]["seq"] if out else term.get("seq", 0), "tick": self._tick[0],
                     **({"first_seq": chunks[0]["seq"]} if recent_turns and chunks else {})}
 
@@ -1387,6 +1632,11 @@ class Relay:
                 # folder that is no project runs there instead (`dir` is then empty): which folder is what the
                 # computer said of that conversation, never what the viewer says.
                 apart, where, called = folder == "", "", ""
+                policy = self._device.get("tool_policy", {}).get(tool, {}) if isinstance(tool, str) else {}
+                if policy.get("mode") == "off":
+                    raise RemoteError("该工具已停用，请先在设置中启用")
+                if policy.get("state") == "missing":
+                    raise RemoteError("该工具未安装，请先在电脑上安装")
                 if tool not in self._device["tools"] or not (apart or folder in self._device["workspaces"]):
                     raise RemoteError("电脑没有报告这个工具或目录")
                 previous = payload.get("previous", "")
@@ -1425,7 +1675,10 @@ class Relay:
                 # Reuse the source session and workspace on both view switches and chat model changes.
                 source = self._reopened(state, payload, tool, folder, chat) if "reopen" in payload else None
                 handed, handed_src = self._handed(state, payload, tool, folder, chat) if ("from" in payload or "from_tool" in payload) else (None, None)
-                session = source["session"] if source else payload.get("session", "")
+                replacing = "replace_empty" in payload
+                if replacing and not source:
+                    raise RemoteError("换 AI 的选项无效")
+                session = source["session"] if source and not replacing else payload.get("session", "")
                 if tool == "agy" and (payload.get("history") or (payload.get("takeover") and not session)):
                     raise RemoteError("请在项目中选择具体的 Antigravity 对话，或新建终端")
                 if payload.get("history") and not session and not previous:
@@ -1435,7 +1688,7 @@ class Relay:
                 if fork and (tool != "codex" or not session or payload.get("takeover") or "codex-fork" not in self._device.get("features", [])):
                     raise RemoteError("电脑端不支持这个副本选项，请更新电脑后台")
                 if source:
-                    where, called = source.get("folder", ""), self._public(source)["title"]
+                    where, called = source.get("folder", ""), "" if replacing else self._public(source)["title"]
                 elif handed:
                     where, called = handed.get("folder", ""), self._public(handed_src)["title"] if handed_src else handed["title"]
                 elif session:
@@ -1480,8 +1733,16 @@ class Relay:
                     term.update(title=source["title"], renamed=True)
                 elif handed_src and handed_src.get("renamed"):
                     term.update(title=handed_src["title"], renamed=True)
+                if source and not replacing:
+                    if source.get("thread_id"):
+                        term["thread_id"] = source["thread_id"]
+                    if source.get("chain"):
+                        term["chain"] = copy.deepcopy(source["chain"])
                 if handed:
                     term["handed_from"] = [handed["tool"], handed["id"].lower()]
+                    term["thread_id"] = handed.get("thread_id") or f"{handed['tool']}:{handed['id'].lower()}"
+                    if handed.get("chain"):
+                        term["chain"] = copy.deepcopy(handed["chain"])
                 state["threads"][terminal] = term
                 _room(state)
             else:
@@ -1498,10 +1759,16 @@ class Relay:
                     return {"id": op_id, "terminal": terminal, "state": "done", "error": ""}
                 if term["state"] != "running":
                     raise RemoteError("终端已结束或尚未启动")
+                if "if_empty" in payload and (action != "close" or payload["if_empty"] is not True
+                        or term.get("form") != "chat" or term.get("empty") is not True or term.get("status") != "idle"
+                        or term.get("team") or term.get("parent") or term.get("task")):
+                    raise RemoteError("原对话已变更，请刷新后重试")
                 if term.get("form") == "chat":
                     if action not in CHAT_ACTIONS:
                         raise RemoteError("这段对话不支持此操作")
-                    if action == "say":
+                    if action == "limit":
+                        _limit_choice(payload, term, self._device)
+                    elif action == "say":
                         attachments = _attachments(payload, self._device.get("features", []))
                         text = _words(payload.get("text"), allow_empty=bool(attachments))
                         if text is None:
@@ -1511,8 +1778,14 @@ class Relay:
                         asked, payload = payload, {"id": op_id, "action": "say", "terminal": terminal, "text": text}
                         if attachments is not None:
                             payload["attachments"] = attachments
-                    elif action == "stop" and term.get("phase") not in ("busy", "confirm"):
-                        raise RemoteError("它现在没有在执行")
+                    elif action == "stop":
+                        limit = term.get("limit") or {}
+                        if limit.get("state") == "switching":
+                            if payload.get("run", limit["run"]) != limit["run"]:
+                                raise RemoteError("转交已变更，请刷新后重试")
+                            payload = dict(action="stop", terminal=terminal, id=op_id, run=limit["run"])
+                        elif "run" in payload or term.get("phase") not in ("busy", "confirm"):
+                            raise RemoteError("它现在没有在执行")
                     elif action == "answer":
                         if not isinstance(payload.get("ask"), str) or not _ask.fullmatch(payload["ask"]) or not isinstance(payload.get("decision"), str) or not CHAT_DECISIONS.fullmatch(payload["decision"]):
                             raise RemoteError("回答无效")
@@ -1542,7 +1815,7 @@ class Relay:
                     if any(type(payload.get(k)) is not int for k in ("cols", "rows")) or not (20 <= payload["cols"] <= 240 and 6 <= payload["rows"] <= 100):
                         raise RemoteError("终端尺寸无效")
                     term["calm_until"] = max(term.get("calm_until", 0), now + REDRAW_SECONDS)
-                elif action not in ("close", "say", "stop", "answer") or term.get("form") != "chat" and action != "close":
+                elif action not in ("close", "say", "stop", "answer", "limit") or term.get("form") != "chat" and action != "close":
                     raise RemoteError("不支持此操作")
             op = {"id": op_id, "terminal": terminal, "state": "queued", "error": "", "at": now, "payload": copy.deepcopy(payload)}
             if asked is not None:
@@ -1572,6 +1845,17 @@ class Relay:
         if type(payload.get("offset", 0)) is not int or payload.get("offset", 0) < 0:
             raise RemoteError("位置无效")
         question = {"id": op_id, "action": action, "dir": folder, "path": where, "offset": payload.get("offset", 0)}
+        if action in MANAGE_ACTIONS:
+            if action in ("file_copy", "file_move"):
+                question["to"] = payload.get("to")
+            for path in (where, question.get("to", where)):
+                if (not isinstance(path, str) or len(path) > 1000 or "\\" in path or ":" in path
+                        or any(ord(c) < 32 for c in path) or any(p in ("", ".", "..") for p in path.split("/"))):
+                    raise RemoteError("请选择项目内的文件或文件夹")
+            if action == "file_recycle":
+                if payload.get("confirmed") is not True:
+                    raise RemoteError("请先确认删除")
+                question["confirmed"] = True
         if action in UPLOAD_ACTIONS:
             upload = payload.get("upload")
             if not isinstance(upload, str) or not re.fullmatch(r"[a-f0-9]{32}", upload):
@@ -1603,6 +1887,8 @@ class Relay:
                 raise RemoteError("电脑端版本不支持按文件名查找，请更新电脑端")
             if action in UPLOAD_ACTIONS and "file-upload" not in self._device.get("features", []):
                 raise RemoteError("这台电脑暂不支持上传文件，请更新 Windows 电脑端")
+            if action in MANAGE_ACTIONS and "file-manage" not in self._device.get("features", []):
+                raise RemoteError("这台电脑暂不支持文件管理，请更新 Windows 电脑端")
             if folder not in self._device["workspaces"]:
                 raise RemoteError("没有这个项目")
             return self._held(question, now, wait)
@@ -1978,6 +2264,8 @@ class Relay:
             name, value = payload.get("name"), payload.get("value")
             if not isinstance(name, str) or not _word.fullmatch(name) or not (type(value) is bool or isinstance(value, str) and _word.fullmatch(value)):
                 raise RemoteError("设置无效")
+            if name.startswith("tool_") and (name[5:] not in SESSION_TOOLS or value not in ("auto", "manual", "off")):
+                raise RemoteError("请选择工具和使用方式")
             question.update(name=name, value=value)
         elif action == "line_switch":
             if not isinstance(payload.get("to"), str) or not _word.fullmatch(payload["to"]):
@@ -1993,7 +2281,11 @@ class Relay:
                 raise RemoteError("操作编号已被其它操作使用")
             if not self._view(now)["online"] or not self._device["enabled"]:
                 raise RemoteError("电脑未连接或远控已关闭，请等待电脑上线后重试")
-            if "settings" not in self._device.get("features", []):
+            features = self._device.get("features", [])
+            if question.get("name") == "limit_auto" and ("limit-handover" not in features or type(question.get("value")) is not bool):
+                raise RemoteError("请更新电脑端后再设置自动转交")
+            policy_request = action == "settings_read" or question.get("name", "").startswith("tool_") or question.get("name") == "limit_auto"
+            if "settings" not in features and not (policy_request and "tool-policy" in features):
                 raise RemoteError("电脑端版本不支持在手机上设置，请更新电脑端")
             return self._held(question, now, wait)
 
@@ -2191,6 +2483,10 @@ class Relay:
                 if context.strip():
                     question["item"]["context"] = context.strip()
             elif action == "team_models":
+                if "tool" in payload:
+                    if payload["tool"] not in self._team_runs():
+                        raise RemoteError("请选择这台电脑上的可用工具")
+                    question["tool"] = payload["tool"]
                 if payload.get("refresh") is True:
                     question["refresh"] = True
             elif action in ("team_stop", "team_resume", "team_remove"):
@@ -2322,25 +2618,57 @@ class Relay:
             before_sessions = list(self._sessions) if isinstance(payload.get("sessions"), list) else None
             dirty = wrote = answered = list_dirty = False
             if isinstance(payload.get("sessions"), list):
-                self._sessions[:] = [
-                    {"id": s["id"], "tool": s["tool"], **_placed(s), "title": s["title"].strip()[:80], "updated": s["updated"],
-                     **{mark: s.get(mark) is True for mark in MARKS}, "now": s.get("live") is True and s.get("now") is not False,
-                     "live": s.get("live") is True, "status": s.get("status") if s.get("status") in ("idle", "busy", "confirm", "waiting") else "", **_reached(s),
-                     "host": s.get("host") if s.get("host") in ("cli", "shared", "remote", "unknown") else "",
-                     "origin": str(s.get("origin") or "")[:60],
-                     "completion": str(s.get("completion") or "")[:200],
-                     # the operation ("app_open") it came of, where it began in a desktop application opened for it from the phone
-                     "opened": s["opened"] if isinstance(s.get("opened"), str) and _id.fullmatch(s["opened"]) else "",
-                     # by what it is used, in the computer's words: by the program that has it open, else by what started it
-                     "kind": str(s.get("kind") or "")[:20],
-                     "can_takeover": s.get("can_takeover") is True, "ownership_known": s.get("ownership_known") is True,
-                     "takeover_reason": str(s.get("takeover_reason") or "")[:200],
-                     # the collaboration task it is or was a member of, while the computer keeps that task
-                     "team": _team(s.get("team")),
-                     **({"organize": _organize(s.get("organize"))} if isinstance(s.get("organize"), dict) else {})}
-                    for s in payload["sessions"][:120]
-                    if isinstance(s, dict) and isinstance(s.get("id"), str) and session_id_ok(s.get("tool"), s["id"]) and s.get("tool") in SESSION_TOOLS
-                    and _placed(s) and isinstance(s.get("title"), str) and s["title"].strip() and type(s.get("updated")) is int]
+                parsed_sessions = []
+                budgets = {True: 200, False: 200}
+                for s in payload["sessions"][:800]:
+                    if not isinstance(s, dict):
+                        continue
+                    sid = s.get("id")
+                    stool = s.get("tool")
+                    stitle = s.get("title")
+                    if not (isinstance(sid, str) and stool in SESSION_TOOLS_SET and session_id_ok(stool, sid)
+                            and isinstance(stitle, str) and type(s.get("updated")) is int):
+                        continue
+                    title_clean = stitle.strip()
+                    if not title_clean:
+                        continue
+                    placed = _placed(s)
+                    if not placed:
+                        continue
+                    child = _child(s.get('child'), stool, info.get('features', []))
+                    if not budgets[bool(child)]:
+                        continue
+                    budgets[bool(child)] -= 1
+                    live = s.get("live") is True
+                    status_val = s.get("status")
+                    host_val = s.get("host")
+                    opened_val = s.get("opened")
+                    entry = {
+                        "id": sid, "tool": stool, **placed, "title": title_clean[:80], "updated": s["updated"],
+                        **{mark: s.get(mark) is True for mark in MARKS}, "now": live and s.get("now") is not False,
+                        "live": live, "status": status_val if status_val in ("idle", "busy", "confirm", "waiting") else "", **_reached(s),
+                        "host": host_val if host_val in ("cli", "shared", "remote", "unknown") else "",
+                        "origin": str(s.get("origin") or "")[:60],
+                        "completion": str(s.get("completion") or "")[:200],
+                        "opened": opened_val if isinstance(opened_val, str) and _id.fullmatch(opened_val) else "",
+                        "kind": str(s.get("kind") or "")[:20],
+                        "can_takeover": s.get("can_takeover") is True, "ownership_known": s.get("ownership_known") is True,
+                        "takeover_reason": str(s.get("takeover_reason") or "")[:200],
+                        "team": _team(s.get("team")),
+                    }
+                    if child:
+                        entry['child'] = child
+                    tid_val = _thread_id(s.get("thread_id"))
+                    if tid_val:
+                        entry["thread_id"] = tid_val
+                    chain_val = _chain(s.get("chain"))
+                    if chain_val:
+                        entry["chain"] = chain_val
+                    org = s.get("organize")
+                    if isinstance(org, dict):
+                        entry["organize"] = _organize(org)
+                    parsed_sessions.append(entry)
+                self._sessions[:] = parsed_sessions
             host_pub = info.get("host_pub_b64")
             if isinstance(host_pub, str) and len(host_pub) >= 32:
                 try:
@@ -2356,8 +2684,10 @@ class Relay:
                            at_desk=info.get("at_desk") is True,
                            version=str(info.get("version") or "")[:20], newer=str(info.get("newer") or "")[:20], shell=_shell(info.get("shell")),
                            max_mode=info.get("max_mode") if info.get("max_mode") in ("full", "edit", "read") else "",
-                           features=[x for x in info.get("features", []) if x in ("codex-fork", "codex-takeover", "terminal-exit", "files", "file-upload", "attachments", "file-attachments", "update", "peek", "organize", "settings", "routes", "git", "worktree", "reach", "marks", "delete", "projects", "end", "outbox", "work", "chains", "brief", "schedule-days", "codex-desktop-control", "agy-desktop-control", "chat", "chat-params", "osc-7501", "teams", "teams-v2", "teams-models", "teams-grouped", "teams-roster", "teams-effort", "teams-flex-rounds", "teams-panel", "teams-promote", "chat-model", "handover", "reopen", "file-find", "tasks") + tuple(CHAT_FEATURES.values()) + tuple(tool + "-desktop-open" for tool in DESKTOP_TOOLS) + tuple(tool + "-team" for tool in TEAM_TOOLS)],
+                           features=[x for x in info.get("features", []) if x in ALLOWED_FEATURES],
                            tools=[x for x in info.get("tools", []) if isinstance(x, str) and x in LABELS],
+                           tool_policy=_tool_policy(info.get("tool_policy")),
+                           limit_auto=info.get("limit_auto") is True and "limit-handover" in info.get("features", []),
                            agy_external=[x for x in info["agy_external"][:16] if type(x) is int and 0 < x < 8640000000000000]
                            if info.get("enabled") is True and isinstance(info.get("agy_external"), list) else [],
                            workspaces=[x for x in info.get("workspaces", []) if isinstance(x, str) and 0 < len(x) <= 60],
@@ -2368,9 +2698,17 @@ class Relay:
             if not was_online or was_enabled != self._device["enabled"]:
                 wrote = True
                 list_dirty = True
-            if before_sessions is not None and self._sessions != before_sessions:
+            sessions_changed = before_sessions is not None and self._sessions != before_sessions
+            if sessions_changed:
                 list_dirty = True
-            if {k: v for k, v in self._device.items() if k != "seen"} != before_device:
+                titles = {}
+                for s in self._sessions:
+                    sid = s["id"]
+                    if sid not in titles:
+                        titles[sid] = s["title"]
+                self._session_titles = titles
+            device_changed = (not was_online) or ({k: v for k, v in self._device.items() if k != "seen"} != before_device)
+            if device_changed:
                 list_dirty = True
             for term in state["threads"].values():
                 if term.get("instance") != instance and term["state"] in ("starting", "running"):
@@ -2378,10 +2716,33 @@ class Relay:
                     _track(term, now)       # or it would keep the phase it had, and be listed as still working
                     _trim(term)
                     dirty = True
+            reported = payload.get("terminals") if isinstance(payload.get("terminals"), list) else None
+            listings = [item for item in (reported or [])[:200] if isinstance(item, dict)]
+            listings.sort(key=lambda item: item.get("state") != "running")
+            listings = listings[:MAX_TERMINALS + MAX_HISTORY]
+            running = {item["id"] for item in listings
+                       if item.get("state") == "running" and isinstance(item.get("id"), str)}
+            replaced = set()
             for ack in payload.get("acks", [])[:200]:
                 if not isinstance(ack, dict):
                     continue
                 op = self._pending.get(ack.get("id"))
+                if op and "expired_target" in op:
+                    target = op.pop("expired_target")
+                    if target.get("instance") != instance:
+                        op.pop("result", None)
+                        op["error"] = "电脑后台已重启，请刷新查看对话"
+                    elif ack.get("error"):
+                        op.pop("result", None)
+                        op["error"] = str(ack["error"])[:300]
+                    elif ack.get("result") == {"replaced_empty": True} and reported is not None:
+                        op.pop("result", None)
+                        if op["terminal"] in running:
+                            state["threads"].setdefault(op["terminal"], target)
+                            op["state"] = "queued"
+                        else:
+                            op["error"] = "新对话已不在运行，请刷新查看对话"
+                    # An ack-only frame leaves success unconfirmed until a live `replaces` report.
                 if op and op["state"] == "queued":
                     answer = ack.get("result")
                     if op["payload"]["action"] in ANSWERED or (op["payload"]["action"] == "start" and isinstance(answer, dict)):
@@ -2399,23 +2760,38 @@ class Relay:
                             if record["dir"] == op["payload"]["name"]:
                                 record["dir"] = op["payload"]["to"].strip()
                                 dirty = True
-                    if term and op["payload"]["action"] == "start" and op["error"]:
+                    if term and op["payload"].get("if_empty") and op["payload"]["action"] == "close" and not op["error"]:
+                        replaced.add(op["terminal"])
+                        state["threads"].pop(op["terminal"])
+                        dirty = list_dirty = True
+                    elif term and op["payload"]["action"] == "start" and op["error"]:
                         term.update(state="closed", error=op["error"])
                         _trim(term)
                         dirty = True
-                    elif term and op["payload"]["action"] == "start" and "reopen" in op["payload"] and op.get("result", {}).get("replaced_empty") is True:
-                        state["threads"].pop(op["payload"]["reopen"], None)
-                        term["session"] = ""
-                        dirty = list_dirty = True
+                        if op["payload"].get("replace_empty"):
+                            state["threads"].pop(op["terminal"])
+                            list_dirty = True
+                    elif term and op["payload"]["action"] == "start" and not op["error"] and "reopen" in op["payload"]:
+                        old_reopen = op["payload"]["reopen"]
+                        if old_reopen != op["terminal"] and state["threads"].pop(old_reopen, None) is not None:
+                            dirty = list_dirty = True
+                        if op.get("result", {}).get("replaced_empty") is True:
+                            replaced.add(old_reopen)
+                            term["replaces"] = old_reopen
+                            if term["state"] == "starting":
+                                term["session"] = ""
+                            dirty = list_dirty = True
                     elif term and op["payload"]["action"] == "start" and not op["error"] and "from" in op["payload"]:
                         from_tool, from_id = op["payload"].get("from_tool"), str(op["payload"].get("from") or "").lower()
+                        new_tid = term.get("thread_id") or ""
                         for old_id in [tid for tid, old in state["threads"].items()
-                                       if tid != op["terminal"] and old.get("tool") == from_tool
-                                       and (old.get("session") or "").lower() == from_id]:
+                                       if tid != op["terminal"] and (
+                                           (old.get("tool") == from_tool and (old.get("session") or "").lower() == from_id)
+                                           or (new_tid and old.get("thread_id") == new_tid)
+                                       )]:
                             state["threads"].pop(old_id, None)
                             dirty = True
                             list_dirty = True
-            reported = payload.get("terminals") if isinstance(payload.get("terminals"), list) else None
             if reported is not None:
                 # The computer names every terminal it has. One that is listed here as running and is no longer among
                 # them ended while the computer was using another relay, or without this relay being told.
@@ -2428,9 +2804,16 @@ class Relay:
             # Closed terminals awaiting their last output must not displace running ones in a report.
             superseded = {tuple(t["handed_from"]) for t in state["threads"].values()
                           if isinstance(t.get("handed_from"), list) and len(t["handed_from"]) == 2}
-            listings = [item for item in (reported or [])[:200] if isinstance(item, dict)]
-            listings.sort(key=lambda item: item.get("state") != "running")
-            for item in listings[:MAX_TERMINALS + MAX_HISTORY]:
+            superseded |= _superseded_set(info.get("superseded"))
+            if superseded:
+                for old_id in [tid for tid, old in state["threads"].items()
+                               if old["state"] == "closed" and (old.get("tool"), (old.get("session") or "").lower()) in superseded]:
+                    state["threads"].pop(old_id, None)
+                    dirty = list_dirty = True
+            for item in listings:
+                # A start ack may travel with the previous heartbeat's terminal list.
+                if isinstance(item.get("id"), str) and item["id"] in replaced:
+                    continue
                 term = state["threads"].get(item.get("id")) if isinstance(item.get("id"), str) else None
                 if term is None and isinstance(item.get("id"), str):
                     if (item.get("tool"), str(item.get("session") or "").lower()) in superseded:
@@ -2449,6 +2832,15 @@ class Relay:
                         _trim(term)
                         dirty = True
                     session = item.get("session")
+                    # The agent only changes a chat's driver after the first productive event.
+                    target = item.get("tool")
+                    if ("limit-handover" in self._device["features"] and term.get("form") == "chat"
+                            and item.get("limit_from") == term["tool"] and target != term["tool"]
+                            and isinstance(target, str) and target in CHAT_TOOLS and not item.get("team")
+                            and not item.get("parent") and not item.get("task") and term.get("dir")
+                            and isinstance(session, str) and session_id_ok(target, session)):
+                        term.update(tool=target, session=session, error="", done=False)
+                        wrote = dirty = list_dirty = True
                     if isinstance(session, str) and session_id_ok(term["tool"], session) and session != term.get("session"):
                         term["session"] = session
                         dirty = True
@@ -2473,24 +2865,74 @@ class Relay:
                         term["session_boundary"] = item.get("session_boundary") is True
                     term["completion"] = str(item.get("completion") or "")[:200]
                     # the collaboration task the computer lists it under; kept with the terminal for its history
+                    child = _child(item.get('child'), term['tool'], self._device['features'])
+                    if child and child != term.get('child'):
+                        term['child'] = child
+                        dirty = list_dirty = True
                     team = _team(item.get("team"))
                     if team != term.get("team", ""):
                         term["team"] = team
                         dirty = True
+                    if "thread_id" in item:
+                        tid_val = _thread_id(item.get("thread_id"))
+                        if tid_val and tid_val != term.get("thread_id", ""):
+                            term["thread_id"] = tid_val
+                            dirty = list_dirty = True
+                    if "chain" in item:
+                        chain_val = _chain(item.get("chain"))
+                        if chain_val != term.get("chain", []):
+                            if chain_val:
+                                term["chain"] = chain_val
+                            else:
+                                term.pop("chain", None)
+                            dirty = list_dirty = True
                     for k, check in (("model", lambda v: isinstance(v, str) and (not v or bool(_model.fullmatch(v)))),
                                      ("effort", lambda v: isinstance(v, str) and (not v or bool(_effort.fullmatch(v.lower())))),
                                      ("mode", lambda v: v in ("", "full", "edit", "read")),
                                      ("branch", lambda v: isinstance(v, str) and len(v) <= 120),
                                      ("worktree", lambda v: isinstance(v, str) and len(v) <= 80),
                                      # a task another conversation gave out: that conversation's terminal, and the task's id
-                                     ("parent", lambda v: isinstance(v, str) and (not v or bool(re.fullmatch(r"[a-f0-9]{32}", v)))),
-                                     ("task", lambda v: isinstance(v, str) and (not v or bool(re.fullmatch(r"[a-f0-9]{8}", v))))):
+                                     ("parent", lambda v: isinstance(v, str) and (not v or bool(_PARENT_RE.fullmatch(v)))),
+                                     ("task", lambda v: isinstance(v, str) and (not v or bool(_TASK_RE.fullmatch(v))))):
                         if k in item and check(item[k]):
                             val = item[k].strip().lower() if k == "effort" else item[k].strip()
                             if val != term.get(k, ""):
                                 term[k] = val
                                 dirty = True
                     if term.get("form") == "chat":
+                        limit = _limit(item, term, self._device["features"])
+                        if term.get("limit") != limit:
+                            if limit:
+                                term["limit"] = limit
+                            else:
+                                term.pop("limit", None)
+                            wrote = dirty = list_dirty = True
+                        old = item.get("replaces")
+                        if ("chat-empty" in self._device["features"] and isinstance(old, str)
+                                and _terminal.fullmatch(old) and old != term["id"] and term.get("replaces") != old):
+                            source = state["threads"].get(old)
+                            if not source or (source.get("instance") == instance and source["dir"] == term["dir"]
+                                              and source.get("form") == "chat" and source.get("empty") is True):
+                                replaced.add(old)
+                                state["threads"].pop(old, None)
+                                term["replaces"] = old
+                                dirty = list_dirty = True
+                                # A restart may preserve the new terminal but lose its pending acknowledgment.
+                                for switch in reversed(self._pending.values()):
+                                    if (switch["terminal"] == term["id"] and switch["payload"].get("replace_empty")
+                                            and switch["payload"].get("reopen") == old):
+                                        switch.pop("expired_target", None)
+                                        self._pending.queued.pop(switch["id"], None)
+                                        switch.update(state="done", error="", result={"replaced_empty": True})
+                                        answered = True
+                                        break
+                        empty = item.get("empty") if "chat-empty" in self._device["features"] else None
+                        if type(empty) is bool and term.get("empty") is not empty:
+                            term["empty"] = empty
+                            dirty = list_dirty = True
+                        elif type(empty) is not bool and "empty" in term:
+                            del term["empty"]
+                            dirty = list_dirty = True
                         # what it said last and what it asks, in the computer's words
                         said, asking = str(item.get("said") or "")[:200], str(item.get("ask") or "")[:2000]
                         approval = item.get("approval")
@@ -2557,14 +2999,22 @@ class Relay:
             if dirty or wrote or list_dirty:
                 if dirty or list_dirty:
                     attached = {t.get("session"): t["id"] for t in state["threads"].values() if t["state"] in ("starting", "running")}
-                    self.sidebar_feed.update_from_overview({
-                        "device": self._view(now),
+                    attached_changed = attached != self._last_attached
+                    self._last_attached = attached
+                    domains = ["terminals", "activity"]
+                    if device_changed:
+                        domains.extend(("host", "routes", "projects", "teams", "quotas"))
+                    if sessions_changed or attached_changed:
+                        domains.append("sessions")
+                    overview_patch = {
+                        "device": self._view(now) if device_changed else {},
                         "terminals": [
-                            dict(self._public(t), said=t.get("said", "") if t.get("form") == "chat" else "")
+                            dict(self._public(t, self._session_titles), said=t.get("said", "") if t.get("form") == "chat" else "")
                             for t in state["threads"].values()
                         ],
-                        "sessions": [_public_session(s, attached.get(s["id"], "")) for s in self._sessions],
-                    })
+                        "sessions": [_public_session(s, attached.get(s["id"], "")) for s in self._sessions] if (sessions_changed or attached_changed) else [],
+                    }
+                    self.sidebar_feed.update_from_overview(overview_patch, domains=domains)
                 self._wake(list_changed=dirty or list_dirty)
             if answered:
                 self._wake_ops()

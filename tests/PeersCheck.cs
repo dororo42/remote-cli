@@ -59,20 +59,20 @@ public static class PeersCheck {
         string root = args[0], claudeCmd = args[1], codexCmd = args[2], agyCmd = args[3], workDir = args[4];
         string selfExe = System.Reflection.Assembly.GetEntryAssembly().Location;
         var launchers = new Dictionary<string, string> { { "claude", claudeCmd }, { "codex", codexCmd }, { "agy", agyCmd } };
-        var quotas = new Quotas(root);
+        var quotas = new Quotas(root, new ToolPolicy(System.AppDomain.CurrentDomain.BaseDirectory, t => "fake"));
         quotas.Note("codex", new List<Quotas.Window> { new Quotas.Window { Name = "five_hour", Used = 15, Resets = 0 } });
         quotas.Note("agy", new List<Quotas.Window> { new Quotas.Window { Name = "five_hour", Used = 92, Resets = 0 } });
 
         string pipe = Peers.PipeName(root);
         string mcpDir = Path.Combine(root, "mcp");
-        var models = new Models(t => null, null);
+        var models = new Models(new ToolPolicy(System.AppDomain.CurrentDomain.BaseDirectory, t => null), null);
         models.RecordLive("codex", new[] {
             new Models.Choice { Id = "gpt-6.1-sol", IsDefault = true, Label = "GPT-6.1 Sol", DefaultEffort = "medium", Efforts = new[] { "medium" } },
             new Models.Choice { Id = "gpt-6.2-astra", Label = "GPT-6.2 Astra", Efforts = new[] { "high", "low" } }
         });
         string driverLog = Path.Combine(root, "codex.jsonl");
         Environment.SetEnvironmentVariable("STANDIN_CODEX_LOG", driverLog);
-        using (var peers = new Peers(pipe, t => launchers.ContainsKey(t) ? launchers[t] : null, quotas, mcpDir, selfExe, 20, models: models)) {
+        using (var peers = new Peers(pipe, new ToolPolicy(System.AppDomain.CurrentDomain.BaseDirectory, t => launchers.ContainsKey(t) ? launchers[t] : null), quotas, mcpDir, selfExe, 20, models: models)) {
             // 1. Offer a seat for Claude Code, verify temp MCP config file and bridge handshake
             var seat = peers.Offer("claude", workDir);
             Require(seat != null, "seat offered");
@@ -103,8 +103,8 @@ public static class PeersCheck {
                     // tools/list: excludes caller ("claude"), includes codex & agy with quota hints & readOnlyHint
                     var list = Rpc(bridge, new Dictionary<string, object> { { "jsonrpc", "2.0" }, { "id", 3 }, { "method", "tools/list" } });
                     var tools = (At(At(list, "result"), "tools") as IEnumerable).Cast<object>().ToList();
-                    Require(tools.Count == 2 && Text(tools[0], "name") == Peers.ToolName && Text(tools[1], "name") == Peers.ModelsToolName, "ask_ai and list_models listed");
-                    Require(true.Equals(At(At(tools[1], "annotations"), "idempotentHint")) && true.Equals(At(At(tools[1], "annotations"), "readOnlyHint")), "read-only catalogue");
+                    Require(tools.Select(t => Text(t, "name")).SequenceEqual(new[] { Peers.ToolName, Peers.ResultToolName, Peers.ModelsToolName }), "ask_ai, ask_result and list_models listed");
+                    Require(true.Equals(At(At(tools[2], "annotations"), "idempotentHint")) && true.Equals(At(At(tools[2], "annotations"), "readOnlyHint")), "read-only catalogue");
                     var catalogue = Json.DeserializeObject(Call(bridge, "list_models", new { tool = "codex" }));
                     var choices = ((IEnumerable)At(At(catalogue, "models"), "codex")).Cast<object>().ToArray();
                     Require(choices.Length == 2 && Text(choices[0], "id") == "gpt-6.1-sol" && true.Equals(At(choices[0], "is_default"))
@@ -173,6 +173,7 @@ public static class PeersCheck {
                 Require(!all.Contains("\"t\":\"ask\""), tool + ": ask_ai ran without prompting the phone: " + all);
                 Require(all.Contains("请教 "), tool + ": step formatted with 请教 title: " + all);
                 if (tool == "codex") Require(all.Contains("方案可行，建议拆出接口。"), "codex: MCP text content extracted cleanly: " + all);
+                if (tool == "agy") Require(all.Contains("请教 Codex：边界条件对吗？") && all.Contains("读取：ask_ai.json"), "agy: the wrapped call names who is asked, reading its description does not: " + all);
                 if (tool == "agy") Require(all.Contains("mcpCount=1"), "agy: ACP session/new received mcpServers: " + all);
             }
         }
@@ -197,7 +198,7 @@ public static class PeersCheck {
             }
         };
         // Single-tool host (only claude installed): ask_ai omitted, start_collaboration still offered!
-        using (var singlePeers = new Peers(pipe2, t => t == "claude" ? claudeCmd : null, quotas, mcpDir, selfExe, 20, hooks)) {
+        using (var singlePeers = new Peers(pipe2, new ToolPolicy(System.AppDomain.CurrentDomain.BaseDirectory, t => t == "claude" ? claudeCmd : null), quotas, mcpDir, selfExe, 20, hooks)) {
             var seat2 = singlePeers.Offer("claude", workDir, "term-1", "demo-proj");
             Require(seat2 != null, "single-tool promotable chat still receives MCP server");
             var bInfo = new ProcessStartInfo(seat2.Command, String.Join(" ", seat2.Args.Select(a => "\"" + a + "\""))) {
@@ -248,7 +249,7 @@ public static class PeersCheck {
         }
 
         canPromote = true;
-        using (var panelPeers = new Peers(Peers.PipeName(root + "-panel"), t => launchers.ContainsKey(t) ? launchers[t] : null, quotas, mcpDir, selfExe, 20, hooks))
+        using (var panelPeers = new Peers(Peers.PipeName(root + "-panel"), new ToolPolicy(System.AppDomain.CurrentDomain.BaseDirectory, t => launchers.ContainsKey(t) ? launchers[t] : null), quotas, mcpDir, selfExe, 20, hooks))
         using (var seat = panelPeers.Offer("claude", workDir, "term-1", "demo-proj"))
         using (var bridge = Process.Start(new ProcessStartInfo(seat.Command, String.Join(" ", seat.Args.Select(a => "\"" + a + "\""))) {
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -269,12 +270,22 @@ public static class PeersCheck {
         //     phone runs, not to one that is a task itself; a call over the pipe reaches Delegations and is said in words.
         string pipe3 = Peers.PipeName(root + "-tasks");
         var begun = new List<Delegations.Opening>();
-        var delegations = new Delegations(new Delegations.Hands {
+        Crew.Seat[] named = null;
+        int manualReads = 0;
+        var taskPolicy = new ToolPolicy(root, t => t == "opencode" ? selfExe : launchers.ContainsKey(t) ? launchers[t] : null);
+        var taskModels = new Models(taskPolicy, (tool, path, ms) => {
+            if (tool != "opencode") return models.Cached(tool);
+            Interlocked.Increment(ref manualReads);
+            return new[] { new Models.Choice { Id = "manual-model", Label = "Manual" } };
+        });
+        taskModels.RecordLive("codex", models.Cached("codex"));
+        var delegations = new Delegations(new Delegations.Hands(taskPolicy) {
+            CrewOf = parent => named,
             Models = models,
             Begin = one => { begun.Add(one); return new Delegations.Began { Terminal = "child-" + begun.Count }; },
             StateOf = t => t == "term-9" ? "busy" : t.StartsWith("child-") ? "busy" : "",
             Say = (t, w) => { }, Stop = t => { }, Close = t => { }, Answer = (t, a, d) => false, Card = (t, c) => { } });
-        using (var taskPeers = new Peers(pipe3, t => launchers.ContainsKey(t) ? launchers[t] : null, quotas, mcpDir, selfExe, 20, null, delegations, models)) {
+        using (var taskPeers = new Peers(pipe3, taskPolicy, quotas, mcpDir, selfExe, 20, null, delegations, taskModels)) {
             var giver = taskPeers.Offer("claude", workDir, "term-9", "demo-proj");
             var child = taskPeers.Offer("codex", workDir, "child-x", "demo-proj", true);
             Func<Chat.McpServer, Process> bridgeOf = s => Process.Start(new ProcessStartInfo(s.Command, String.Join(" ", s.Args.Select(a => "\"" + a + "\""))) {
@@ -289,7 +300,7 @@ public static class PeersCheck {
                     Require(given.Contains(Peers.DelegateToolName) && given.Contains(Peers.StatusToolName) && given.Contains(Peers.CancelToolName) && given.Contains(Peers.AnswerToolName) && given.Contains(Peers.ToolName),
                         "the giver is offered the task tools: " + String.Join(",", given));
                     var childTools = names(b2);
-                    Require(childTools.SequenceEqual(new[] { Peers.ToolName, Peers.ModelsToolName }), "child gets only consultation and catalogue: " + String.Join(",", childTools));
+                    Require(childTools.SequenceEqual(new[] { Peers.ToolName, Peers.ResultToolName, Peers.ModelsToolName }), "child gets only consultation and catalogue: " + String.Join(",", childTools));
                     var listed = (At(At(Rpc(b1, new Dictionary<string, object> { { "jsonrpc", "2.0" }, { "id", 2 }, { "method", "tools/list" } }), "result"), "tools") as IEnumerable).Cast<object>()
                         .First(t => Text(t, "name") == Peers.DelegateToolName);
                     string about = Text(listed, "description");
@@ -308,6 +319,18 @@ public static class PeersCheck {
                     Require(isErr && refused.Contains("不能派出子任务") && begun.Count == 1, "a task cannot give work out: " + refused);
                     string selected = Call(b1, "delegate_task", new { tool = "codex", task = "审查", model = "astra", effort = "high" });
                     Require(selected.Contains("gpt-6.2-astra") && selected.Contains("high") && begun.Last().Model == "gpt-6.2-astra" && begun.Last().Effort == "high", "delegate selection over pipe");
+                    Func<string[]> modelTools = () => {
+                        var defs = (IEnumerable)At(At(Rpc(b1, new { jsonrpc = "2.0", id = 51, method = "tools/list" }), "result"), "tools");
+                        var def = defs.Cast<object>().Single(t => Text(t, "name") == Peers.ModelsToolName);
+                        return ((IEnumerable)At(At(At(At(def, "inputSchema"), "properties"), "tool"), "enum")).Cast<string>().ToArray();
+                    };
+                    Require(!modelTools().Contains("opencode") && !Call(b1, "list_models", new {}).Contains("opencode"), "no manual tool by default");
+                    CallText(Rpc(b1, new { jsonrpc = "2.0", id = 52, method = "tools/call", @params = new { name = "list_models", arguments = new { tool = "opencode" } } }), out isErr);
+                    Require(isErr && manualReads == 0, "no manual probe without a named member");
+                    named = new[] { new Crew.Seat { Tool = "opencode" } };
+                    Require(modelTools().SequenceEqual(new[] { "opencode" }), "leader model enum must follow the named roster");
+                    Require(Call(b1, "list_models", new { tool = "opencode" }).Contains("manual-model") && manualReads == 1, "read the named manual member's models");
+                    Require(!Call(b1, "list_models", new {}).Contains("codex"), "do not list nonmembers");
                 } finally {
                     foreach (var b in new[] { b1, b2 }) { try { b.StandardInput.Close(); } catch { } if (!b.WaitForExit(3000)) try { b.Kill(); } catch { } }
                     giver.Dispose(); child.Dispose();

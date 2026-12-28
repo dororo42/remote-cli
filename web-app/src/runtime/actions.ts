@@ -1,4 +1,6 @@
-import { conversationAction, terminalOp, workAction } from './api';
+import '../../../web/ui/chat-switch.js';
+import { conversationAction, fetchOverview, fetchTerminalChunks, terminalOp, workAction } from './api';
+import type { TerminalEntry } from './types';
 import { isChatTool, type Thread } from './threads';
 
 /**
@@ -40,6 +42,14 @@ export async function stop(t: Thread): Promise<void> {
   const s = t.record;
   const way = s?.ways?.stop || s?.transport || 'hook';
   await conversationAction({ ...recordPayload(t, 'stop'), transport: way, ...(way === 'codex-desktop' && s?.turn ? { turn: s.turn } : {}) });
+}
+
+/** The computer owns these messages. The preview in the overview can be truncated. */
+export async function manageQueued(t: Thread, message?: string) {
+  await conversationAction({
+    ...recordPayload(t, message ? 'withdraw' : 'release'),
+    ...(message ? { message } : {}),
+  });
 }
 
 /** Answers what it asks: `allow`, `always`, `deny`, or `choice:<n>`. */
@@ -151,6 +161,22 @@ export async function restart(t: Thread, features: string[] = []): Promise<strin
     }
     throw err;
   }
+}
+
+declare global {
+  interface Window {
+    RemoteChatSwitch: (source: TerminalEntry, choice: { tool: string; model: string; effort: string }, modern: boolean,
+      api: { send: typeof terminalOp; overview: typeof fetchOverview; read: (id: string) => Promise<unknown>;
+        confirm: (text: string) => Promise<boolean> }) => Promise<string>;
+  }
+}
+
+export async function replaceDraft(t: Thread, tool: string, model: string, effort: string, modern: boolean,
+  confirm: (text: string) => Promise<boolean>) {
+  if (!t.terminal || t.runtime !== 'chat' || t.team) return '';
+  return window.RemoteChatSwitch(t.terminal, { tool, model, effort }, modern, {
+    send: terminalOp, overview: fetchOverview, read: id => fetchTerminalChunks(id, 0, 0), confirm,
+  });
 }
 
 export async function changeModel(t: Thread, model: string, effort: string): Promise<string | undefined> {

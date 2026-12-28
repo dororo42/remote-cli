@@ -187,12 +187,12 @@
     if (Array.isArray(pending)) pending.forEach(p => {
       if (p && /^[a-f0-9]{32}$/.test(p.id) && typeof p.text === 'string' && typeof p.draft === 'string' && p.draft.length <= 8000) {
         const pictures = Array.isArray(p.pictures) ? p.pictures.filter(name => RemoteAttach.NAME.test(name)).slice(0, RemoteAttach.MOST) : [];
-        mine.set(p.id, { id: p.id, text: p.text, draft: p.draft, pictures, state: ['accepted', 'rejected'].includes(p.state) ? p.state : 'unknown', error: p.error || '', node: null });
+        mine.set(p.id, { id: p.id, text: p.text, draft: p.draft, pictures, sentAt: p.sentAt, state: ['accepted', 'rejected'].includes(p.state) ? p.state : 'unknown', error: p.error || '', node: null });
       }
     });
   } catch (error) { /* an unreadable receipt does not prevent the conversation from loading */ }
   function saveMine() {
-    const rows = Array.from(mine.values(), ({ id, text, draft, pictures, state, error }) => ({ id, text, draft, pictures, state, error }));
+    const rows = Array.from(mine.values(), ({ id, text, draft, pictures, sentAt, state, error }) => ({ id, text, draft, pictures, sentAt, state, error }));
     pendingStore.set(rows.length ? JSON.stringify(rows) : '');
   }
   const OUT_MOST = 200000;
@@ -233,32 +233,145 @@
     };
     const node = el('div', { className: 'relayed shut' }, head, body);
     node.findText = text;
+    if (kind === '结果') {
+      const parts = text.split(/^## 子任务 ([a-f0-9]{8})（/gm);
+      node.results = parts.filter((_, i) => i % 2).map((id, i) => ({ id, text: parts[2*i+2].split('\n').slice(1).join('\n').trim() }));
+    }
     node.showMatch = active => show(active || expanded);
     head.onclick = () => { expanded = body.hidden; show(expanded); };
     return node;
   }
-  // ---- the tasks this conversation gave out (`task` events): one card each, brought up to date in place; a tap opens
-  // the task's own conversation.
+  // Keep a small anchor at each delivery. A prepended history page may move the
+  // first anchor, while the latest delivery still supplies the displayed result.
+  function joinResults() {
+    if (!tasks.size) return;
+    const first = new Map(), latest = new Map();
+    for (const node of said.querySelectorAll('.relayed, [data-returned]')) {
+      if (!node.results?.length || !node.results.every(r => tasks.has(r.id))) continue;
+      let anchor = node;
+      if (!node.hasAttribute('data-returned')) {
+        anchor = el('span', { hidden: true });
+        anchor.dataset.returned = '1'; anchor.results = node.results;
+        node.replaceWith(anchor);
+      }
+      for (const result of anchor.results) {
+        if (!first.has(result.id)) first.set(result.id, anchor);
+        latest.set(result.id, result.text);
+      }
+    }
+    for (const step of said.querySelectorAll('.step:not([data-task])')) {
+      if (!/^(派给 |派出子任务)/.test(step.querySelector('.what')?.textContent || '')) continue;
+      const words = step.textContent, id = words.match(/[a-f0-9]{8}/)?.[0];
+      const matches = id ? [id] : [...tasks].filter(([, c]) => c.event.title && words.includes(c.event.title)).map(([key]) => key);
+      if (matches.length !== 1 || !tasks.has(matches[0])) continue;
+      const card = tasks.get(matches[0]);
+      step.dataset.task = matches[0]; step.hidden = true;
+      if (!first.has(matches[0])) step.after(card.node, card.details);
+    }
+    for (const [id, anchor] of first) {
+      const card = tasks.get(id);
+      if (card.anchor !== anchor) {
+        anchor.before(card.node, card.details);
+        card.anchor = anchor;
+      }
+      const text = latest.get(id);
+      if (card.result !== text && card.open) { card.result = text; showResult(card); }
+      card.result = text;
+      if (text && !card.event.said) card.line.textContent = text.split('\n')[0];
+    }
+    const group = said.querySelector('.past-tasks');
+    if (group) {
+      const count = group.querySelectorAll('.task').length;
+      if (count) { group.firstChild.textContent = '较早的子任务 ' + count + ' 个'; if (group !== said.firstElementChild) said.prepend(group); }
+      else group.remove();
+    }
+  }
+  function visitTask(record, id) {
+    const query = id ? { id } : { session: record.id, tool: record.tool, dir: record.dir, title: record.title };
+    location.href = '?' + new URLSearchParams({ ...query, from: 'task' });
+  }
+  async function showResult(card) {
+    const e = card.event;
+    const body = card.body;
+    const read = e.record && (!card.result || card.result.includes('task_status'));
+    setText(body, read ? '正在读取…' : card.result || e.said || e.error || '暂无结果', false);
+    if (read) {
+      try {
+        const reply = await work.api('api/conversation', { id: newId(), session: e.record.id });
+        const last = reply.messages?.slice().reverse().find(m => m.role === 'assistant' && m.text);
+        if (card.event !== e) return;
+        setText(body, last?.text || card.result || e.said || '暂无结果', false);
+      } catch (_) { setText(body, card.result || e.said || '暂时读不到结果', false); }
+    }
+  }
+  function restoreTasks(data) {
+    if (!terminal || !data) return;
+    const records = data.sessions || [], live = data.terminals || [];
+    const own = records.find(s => s.id === terminal.session && s.tool === terminal.tool);
+    const link = terminal.child || own?.child;
+    if (link || terminal.parent || own?.kind === '子任务') {
+      const parent = records.find(s => s.id === link?.parent_session && s.tool === link?.parent_tool);
+      const t = live.find(t => t.id === terminal.parent || (t.session && t.session === link?.parent_session && t.tool === link.parent_tool));
+      if (!said.querySelector('.task-parent')) said.prepend(el('button', { type: 'button', className: 'task-parent',
+        textContent: t || parent ? '返回主对话 · ' + (t?.title || parent.title) : '历史子任务', disabled: !t && !parent,
+        onclick: () => visitTask(parent, t?.id) }));
+    }
+    if (!terminal.session) return;
+    for (const s of records) {
+      const c = s.child;
+      if (!c || c.parent_session !== terminal.session || c.parent_tool !== terminal.tool) continue;
+      const prior = tasks.get(c.task_id)?.event;
+      taskCard({ id: 'task-' + c.task_id, ...c, tool: s.tool, title: s.title, ...prior, record: s });
+    }
+    joinResults();
+  }
   const tasks = new Map();
-  const TASK_STATES = { queued: '排队', running: '进行中', waiting: '等回答', completed: '已完成', failed: '未完成', cancelled: '已停止' };
-  function tookOf(e) {
-    if (!e.ended || !e.started) return '';
-    const s = Math.max(0, Math.round((e.ended - e.started) / 1000));
-    return s < 60 ? s + ' 秒' : Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
+  const TASK_STATES = { history: '历史记录', interrupted: '已中断', queued: '排队', running: '进行中', waiting: '等回答', completed: '已完成', failed: '未完成', cancelled: '已停止' };
+  function taskTime(card) {
+    const e = card.event;
+    const end = e.ended || (['running', 'queued', 'waiting'].includes(e.state) && Date.now());
+    card.state.textContent = (TASK_STATES[e.state] || e.state) + (end && e.started ? ' · ' + worked(end - e.started) : '');
   }
   function taskCard(e) {
-    let card = tasks.get(e.id);
+    const key = e.task_id || e.id;
+    let card = tasks.get(key);
     if (!card) {
       card = { node: el('button', { type: 'button', className: 'task' }), mark: el('span', { ariaHidden: 'true' }),
         title: el('b'), line: el('span', { className: 'line' }), state: el('span', { className: 'state' }) };
       card.node.append(card.mark, el('span', { className: 'body' }, card.title, card.line), card.state, chev());
-      tasks.set(e.id, card);
+      tasks.set(key, card);
       // the card takes the place of the step that gave the task out: it says the same, and more
-      const step = Array.from(said.querySelectorAll('.step:not([data-task])')).reverse().find(n => /^(派给 |派出子任务)/.test((n.querySelector('.what') || {}).textContent || ''));
+      const step = !e.record && e.kind !== 'consult' && Array.from(said.querySelectorAll('.step:not([data-task])')).reverse().find(n => /^(派给 |派出子任务)/.test((n.querySelector('.what') || {}).textContent || ''));
       if (step) { step.dataset.task = e.id; step.after(card.node); step.hidden = true; }
-      else intoSteps(said, card.node);
+      else if (e.record && !['running', 'waiting', 'queued'].includes(e.state)) {
+        let group = said.querySelector('.past-tasks');
+        if (!group) {
+          group = el('details', { className: 'past-tasks' }, el('summary', {}));
+          said.prepend(group);
+        }
+        group.append(card.node);
+      } else intoSteps(said, card.node);
     }
-    card.node.onclick = () => { if (e.terminal) location.href = '?id=' + encodeURIComponent(e.terminal) + '&from=task'; };
+    if (card.event?.record && !e.record) e = { ...e, record: card.event.record };
+    card.event = e;
+    card.node.dataset.kind = e.kind || 'task';
+    if (e.kind !== 'consult' && !card.body) {
+      card.body = el('div', { className: 'text md' });
+      const jump = el('button', { type: 'button', className: 'task-jump', textContent: '打开子任务记录',
+        onclick: () => visitTask(card.event.record, card.event.record?.terminal || (!card.event.record && card.event.terminal)) });
+      card.details = el('div', { className: 'task-details', hidden: true }, card.body, jump);
+      card.node.after(card.details);
+      card.jump = jump;
+    }
+    if (card.jump) card.jump.hidden = !e.record && !e.terminal;
+    card.node.setAttribute('aria-expanded', String(!!card.open));
+    card.node.onclick = () => {
+      card.open = !card.open;
+      if (e.kind === 'consult') return taskCard(e);
+      card.node.setAttribute('aria-expanded', String(card.open));
+      card.details.hidden = !card.open;
+      if (card.open) showResult(card);
+    };
     if (card.tool !== e.tool) {       // (another AI may take the task over)
       card.tool = e.tool;
       card.mark.className = 'mark tool-' + (['claude', 'codex', 'agy'].includes(e.tool) ? e.tool : 'codex');
@@ -266,9 +379,12 @@
     }
     card.node.dataset.state = e.state;
     card.title.textContent = (TOOLS[e.tool] || e.tool) + ' · ' + (e.title || '子任务');
-    card.line.textContent = e.state === 'completed' ? (e.said || '已交回结果') : e.state === 'waiting' ? '在等回答：' + (e.question || '') : e.state === 'running' ? (e.note || (e.worktree ? '在独立工作树里进行' : '正在进行')) : (e.note || e.error || '');
-    const took = tookOf(e);
-    card.state.textContent = (TASK_STATES[e.state] || e.state) + (took ? ' · ' + took : '');
+    card.line.textContent = e.state === 'completed' ? (e.said || '已交回结果') : e.state === 'waiting' ? '在等回答：' + (e.question || '') : e.state === 'running' ? (e.note || (e.worktree ? '在独立工作树里进行' : '正在进行')) : (e.said || e.note || e.error || '展开查看结果');
+    if (e.kind === 'consult') {
+      card.node.setAttribute('aria-expanded', String(!!card.open));
+      if (card.open) card.line.textContent = e.question + '\n\n' + card.line.textContent;
+    }
+    taskTime(card);
   }
   const shotsOf = names => RemoteAttach.shots(names, { base: '../', dir: terminal ? terminal.dir : '', from: 'terminal' });
   function userNode(text) {
@@ -547,10 +663,14 @@
     $('send').hidden = working && !typed && !sendingPictures && !handingOver && !startingChat;
     $('send').classList.toggle('ready', typed);
     $('again').hidden = !(ended && terminal.session && !lazy);
+    $('promote').hidden = !terminal?.dir || !!terminal.team || !work.has('teams-promote') || !work.usable() ||
+      !!pendingSwitch || kind === 'starting' || kind === 'confirm' || kind === 'busy' || (ended && !lazy) ||
+      terminal.mode === 'read' || !!terminal.worktree || work.data?.device?.max_mode === 'read';
     drawParams(ended && !lazy);
+    drawLimit();
     $('write').hidden = !!(ended && !lazy);
-    $('go').hidden = !(kind === 'idle' && (lastEnd === 'stopped' || lastEnd === 'failed') && !typed && !pendingSwitch);
-    $('send').disabled = kind === 'off' || handingOver || startingChat;
+    $('go').hidden = !!limitOf() || !(kind === 'idle' && (lastEnd === 'stopped' || lastEnd === 'failed') && !typed && !pendingSwitch);
+    $('send').disabled = kind === 'off' || handingOver || startingChat || limitOf()?.state === 'switching';
     $('send').classList.toggle('going', sendingPictures || handingOver || startingChat);
   }
   function idleLabel() {
@@ -562,6 +682,47 @@
     pendingSwitch = next && terminal && next.tool && next.tool !== terminal.tool ? next : null;
     stands();
     if (pendingSwitch) setTimeout(() => box.focus(), 60);
+  }
+  function limitOf() {
+    if (!terminal?.dir || terminal.team || terminal.task || terminal.parent || terminal.state !== 'running' || !work.has('limit-handover')) return null;
+    return terminal.limit;
+  }
+  async function chooseLimit(choice, tool = '', model = '', effort = '') {
+    const limit = limitOf();
+    if (!limit || !device.online || (limit.state === 'switching') !== (choice === 'stop')) return;
+    const buttons = $('limit-bar').querySelectorAll('button');
+    buttons.forEach(b => { b.disabled = true; });
+    try {
+      await work.terminal(choice === 'stop' ? { action: 'stop', terminal: terminal.id, run: limit.run }
+        : { action: 'limit', terminal: terminal.id, run: limit.run, choice,
+        ...(choice === 'switch' ? { tool, model, effort } : {}) });
+      setPendingSwitch(null);
+    } finally { buttons.forEach(b => { b.disabled = !device.online; }); }
+  }
+  function drawLimit() {
+    const bar = $('limit-bar'), limit = limitOf();
+    bar.hidden = !limit;
+    if (!limit) { delete bar.dataset.limit; return; }
+    const signature = JSON.stringify([limit, device.tool_policy, terminal.id, device.online, limit.resets * 1000 > Date.now()]);
+    if (bar.dataset.limit && bar.dataset.signature === signature) return;
+    bar.dataset.signature = signature;
+    bar.dataset.limit = limit.state;
+    const title = document.createElement('strong');
+    title.textContent = RemoteToolPolicy.limitText(limit, key => TOOLS[key] || 'AI');
+    bar.replaceChildren(title);
+    const add = (label, choice) => {
+      const button = document.createElement('button');
+      button.type = 'button'; button.textContent = label; button.dataset.choice = choice;
+      button.disabled = !device.online;
+      button.onclick = () => choice === 'other' ? $('params-btn').click()
+        : chooseLimit(choice, limit.suggest).catch(err => toast(err.message || '没有完成，请重试'));
+      bar.append(button);
+    };
+    if (limit.state === 'waiting') return add('取消', 'cancel');
+    if (limit.state === 'switching') return add('停止转交', 'stop');
+    if (limit.suggest && RemoteToolPolicy.automatic(device, limit.suggest)) add('交给 ' + (TOOLS[limit.suggest] || 'AI'), 'switch');
+    add('换其他', 'other');
+    if (limit.resets * 1000 > Date.now()) add('重置后继续', 'wait');
   }
   function drawParams(ended) {
     const button = $('params-btn'), bar = $('switch-bar');
@@ -703,6 +864,7 @@
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) markSeen(); });
 
+  let restoredSession;
   function receive(item) {
     reader.change(() => {
     if (item.device) device = item.device;
@@ -722,6 +884,11 @@
     redraw();
     mine.forEach(p => { if (!p.node) { p.node = bubble(p); said.append(p.node); } });
     header(); stands(); markSeen();
+    joinResults();
+    if (!drawn || item.reset || (terminal?.session && terminal.session !== restoredSession)) {
+      restoredSession = terminal?.session;
+      work.ensure().then(restoreTasks, () => {});
+    }
     if (!drawn && !said.children.length) said.append(el('p', { className: 'empty', textContent: '发一句话开始' }));
     else if (said.children.length > 1) said.querySelectorAll('.empty').forEach(node => node.remove());
     drawn = true;
@@ -731,13 +898,16 @@
   // ---- what is written here
   const box = $('box');
   box.value = draft.get();
+  function receiptLabel(p) {
+    const labels = { queued: '正在送达', retrying: '连接中断，正在确认送达', accepted: workingMode === 'compacting' ? '已提交，等待压缩完成' : '已提交，等待回执', unknown: '送达结果未知，请先检查对话', rejected: '没有送出：' + (p.error || '') };
+    return (labels[p.state] || labels.queued) + (p.sentAt && ['queued', 'retrying', 'accepted'].includes(p.state) ? ' · ' + worked(Date.now() - p.sentAt) : '');
+  }
   function bubble(p) {
-    const labels = { queued: '正在送达', retrying: '连接中断，正在确认送达', accepted: '已提交，等待对话接收', unknown: '送达结果未知，请先检查对话', rejected: '没有送出：' + (p.error || '') };
     const pictures = p.pictures || [];
     const node = el('div', { className: 'user going' + (pictures.length ? ' with-shots' : '') + (p.state === 'rejected' || p.state === 'unknown' ? ' failed' : '') },
       pictures.length ? (p.text ? el('span', { className: 'words', textContent: p.text }) : '') : p.text,
       pictures.length ? shotsOf(pictures) : '',
-      el('small', { textContent: labels[p.state] || labels.queued }));
+      el('small', { textContent: receiptLabel(p) }));
     if (p.state === 'rejected' || p.state === 'unknown') node.append(el('button', { type: 'button', textContent: p.state === 'unknown' ? '检查后重新编辑' : '重新编辑', onclick: () => {
       const restore = () => {
         if ((box.value.trim() && box.value !== p.draft) || (p.pictures && p.pictures.length && picker.count)) return toast('输入框里还有未发送的内容，请先处理');
@@ -760,7 +930,7 @@
     text = text.trim();
     if ((!text && !attachments.length) || !terminal || terminal.state === 'closed') return false;
     if (Array.from(mine.values()).some(p => sameMessage(p, text, pictures))) { toast('这条消息正在确认送达，请先查看它的状态'); return false; }
-    const p = { id: newId(), text, draft: original, pictures, state: 'queued' };
+    const p = { id: newId(), text, draft: original, pictures, sentAt: Date.now(), state: 'queued' };
     draft.set(box.value);
     mine.set(p.id, p);
     saveMine();
@@ -796,11 +966,44 @@
     if (!event.repeat) $('write').requestSubmit();
   });
   // The picture button, shown where the computer takes pictures with a message and the conversation is in a project.
-  let sendingPictures = false, pictureAsked = false;
-  const picker = new RemoteAttach.Picker({ form: $('write'), before: $('questions'), base: '../', dir: () => terminal ? terminal.dir : '', toast, changed: () => stands() });
+  let sendingPictures = false, pictureAsked = false, picturesRestored = false;
+  const attachmentDraft = id => new RemoteConversation.Draft(location.pathname + ':' + (id || draftScope) + ':attachments');
+  const picker = new RemoteAttach.Picker({ form: $('write'), before: $('questions'), base: '../', dir: () => terminal ? terminal.dir : '', toast, changed() {
+    const uploaded = picker.items.filter(item => item.sent).map(item => item.name);
+    if (terminal) attachmentDraft(terminal.id).set(uploaded.length ? JSON.stringify(uploaded) : '');
+    stands();
+  } });
+  async function prepareSwitch() {
+    if (picker.count) await picker.upload(() => {});
+  }
+  function followReplacement(id) {
+    new RemoteConversation.Draft(location.pathname + ':' + id).set(box.value);
+    const previous = attachmentDraft(draftScope);
+    if (picker.count || previous.get()) attachmentDraft(id).set(picker.count ? JSON.stringify(picker.names) : previous.get());
+    previous.set('');
+    draft.clear(box.value);
+    location.replace('?id=' + encodeURIComponent(id) + chatTail());
+    return true;
+  }
+  async function recoverReplacement(text) {
+    if (!standbyMode && !handingOver && !sendingPictures) {
+      try {
+        const data = await work.api('api/terminal');
+        const next = data.terminals.find(t => t.replaces === idParam && t.state !== 'closed');
+        if (next) return followReplacement(next.id);
+      } catch { /* The bridge will reconnect. */ }
+    }
+    toast(text);
+  }
   function canPicture() {
     if (pictureAsked || !terminal) return;
     pictureAsked = true;
+    if (!picturesRestored) {
+      picturesRestored = true;
+      const saved = attachmentDraft(terminal.id);
+      try { if (saved.get()) picker.restore(JSON.parse(saved.get())); }
+      catch { saved.set(''); }
+    }
     work.ensure().then(data => { knowRoot(data); picker.allowFiles = !!data?.device.features?.includes('file-attachments'); picker.enabled = !!(data && terminal.dir && (data.device.features || []).includes('attachments')); }, () => { pictureAsked = false; });
   }
   function chatTail() {
@@ -903,6 +1106,7 @@
         terminal.tool = listed.tool || terminal.tool;
         terminal.dir = listed.dir || '';
         terminal.folder = listed.folder || '';
+        terminal.team = listed.team || '';
         terminal.title = (listed.organize && listed.organize.title) || listed.title || terminal.title;
       }
       standbyCanChat = chatFeatureOk(terminal.tool, device);
@@ -910,6 +1114,7 @@
       header(); stands();
     }, () => {});
     await Promise.all([syncMeta, renderHistory()]);
+    restoreTasks(work.data);
   }
   async function handoverSend(words, target) {
     if (!words || !terminal || terminal.state === 'closed') return;
@@ -977,10 +1182,16 @@
   $('params-btn').onclick = () => {
     if (!terminal) return;
     if (!device.online) return toast('电脑离线');
+    if (limitOf()?.state === 'switching') return toast('正在转交，请稍候');
     work.ensure();
     RemoteSheet.open(RemoteSwitch.page(work, of(), {
       reopen: choice => {
+        if (limitOf()) {
+          if (!choice.tool && (!choice.model || choice.model === terminal.model)) throw new Error('请选择其他 AI 或模型');
+          return chooseLimit('switch', choice.tool || terminal.tool, choice.model, choice.effort);
+        }
         if (canLazyResume()) {
+          if (choice.tool) return setPendingSwitch(choice);
           terminal.model = choice.model || '';
           terminal.effort = choice.effort || '';
           if (choice.mode !== undefined) terminal.mode = choice.mode || '';
@@ -992,7 +1203,7 @@
       },
       stage: setPendingSwitch,
       pending: pendingSwitch,
-      busy: () => state === 'busy' || state === 'confirm' ? '这一轮结束后再切换' : ''
+      busy: () => state === 'busy' || state === 'confirm' || sendingPictures || handingOver || mine.size ? '这一轮结束后再切换' : ''
     }), '切换 AI 与模型');
   };
   if ($('team-bar')) $('team-bar').onclick = () => { if (terminal && terminal.team) openTeam(terminal.team); };
@@ -1001,18 +1212,35 @@
   // let it go. `form`: 'chat' to go on with it as a conversation (restarted: its tool started anew, `more` the model,
   // effort and permission mode it goes on with), '' in a terminal's screen.
   async function reopen(form, more = {}) {
+    if (handingOver || sendingPictures || startingChat) return;
+    handingOver = true; stands();
+    try { return await changeTerminal(form, more); }
+    finally { handingOver = false; stands(); }
+  }
+  async function changeTerminal(form, more) {
     const { tool, dir, session, id: was } = terminal;
     const tail = () => bridge().teamQuery ? bridge().teamQuery() : (new URLSearchParams(location.search).get('from') === 'bench' ? '&from=bench' : '');
+    if (form !== 'chat' && !['claude', 'codex'].includes(tool)) throw new Error('这个工具不支持切换到终端界面');
+    if (form === 'chat' && terminal.state !== 'closed' && 'model' in more && !more.restart) {
+      const id = await RemoteChatSwitch(terminal, { tool, ...more }, work.has('chat-empty'), {
+        send: op => work.terminal(op), overview: () => work.api('api/terminal'),
+        read: id => work.api('api/terminal?terminal=' + id + '&after=0'), prepare: prepareSwitch,
+        confirm: text => RemoteSheet.confirm({ title: '切换 AI', text, label: '切换', act: sheet => sheet.close(true) }).result
+      });
+      if (id) return followReplacement(id);
+      if (more.tool && more.tool !== tool) {
+        if (!work.has('handover') || !terminal.session) throw new Error('请更新电脑端和中转后再交接对话');
+        return setPendingSwitch(more);
+      }
+    }
     if (form === 'chat' && terminal.state !== 'closed' && 'model' in more && work.has('chat-model') && work.has('reopen')) {
       const { model, effort, mode } = more;
+      await prepareSwitch();
       const started = await work.terminal({
         action: 'start', tool, dir, form, reopen: was, model, effort: effort || '',
         ...(mode && mode !== terminal.mode ? { mode } : {})
       });
-      new RemoteConversation.Draft(location.pathname + ':' + started.terminal).set(box.value);
-      draft.clear(box.value);
-      location.replace('?id=' + encodeURIComponent(started.terminal) + tail());
-      return;
+      return followReplacement(started.terminal);
     }
     // shown the other way as it is: the computer ends this one and goes on with it in one step (`reopen`)
     if (!Object.keys(more).length && form !== 'chat' && session && terminal.state !== 'closed' && work.has('reopen') && (tool === 'claude' || tool === 'codex')) {
@@ -1056,7 +1284,24 @@
     readline: ['行距', [['tight', '紧凑'], ['normal', '标准'], ['loose', '宽松']], 'normal'],
     readfont: ['字体', [['sans', '默认'], ['serif', '衬线'], ['mono', '等宽']], 'sans'] };
   const STATE = { busy: ['正在执行', 'var(--busy)'], confirm: ['等你确认', 'var(--bad)'], starting: ['正在启动', 'var(--accent)'], idle: ['等你的消息', 'var(--good)'], ended: ['已结束', 'var(--muted)'] };
-  const of = () => ({ id: terminal.session || '', tool: terminal.tool, title: terminal.title || TOOLS[terminal.tool], dir: terminal.dir || '', terminal: terminal.id, model: terminal.model || '', effort: terminal.effort || '', mode: terminal.mode || '' });
+  const of = () => ({ limit: limitOf(), id: terminal.session || '', empty: terminal.empty, tool: terminal.tool, title: terminal.title || TOOLS[terminal.tool], dir: terminal.dir || '', terminal: terminal.id, model: terminal.model || '', effort: terminal.effort || '', mode: terminal.mode || '' });
+  function promoteWhy() {
+    if (!terminal.dir) return '这段对话不在项目里';
+    if (terminal.worktree) return '独立工作区与项目文件不同，请先回到主项目';
+    if (terminal.mode === 'read' || work.data?.device?.max_mode === 'read') return '只读对话不能担任主笔或领队';
+    if (terminal.state === 'closed') return canLazyResume() ? '' : '请先继续这段对话';
+    if (state === 'busy' || state === 'confirm' || terminal.state === 'starting') return '请等本轮结束后再转为协作';
+    return '';
+  }
+  function promote(sheet) {
+    const why = promoteWhy();
+    if (why) return toast(why);
+    const page = work.promotePage({ ...of(), terminal: canLazyResume() ? '' : terminal.id, draft: box.value.trim() },
+      team => { if (team?.id) openTeam(team.id); });
+    if (sheet) sheet.push(page);
+    else RemoteSheet.open(page, '转为协作');
+  }
+  $('promote').onclick = () => promote();
   function menuPage() {
     const { ui } = RemoteSheet;
     let refreshed = false;
@@ -1082,17 +1327,10 @@
         if (terminal.session && work.has('work') && work.takersOf(terminal.session).length > 0) {
           rows.push(ui.row({ icon: 'hand', tint: 'muted', id: 'menu-forward', label: '转发给其他对话', detail: '把当前进展摘要发给另一段开着的对话', go: () => work.handoff(p.sheet, of()) }));
         }
-        const promoteWhy = !terminal.dir ? '这段对话不在项目里'
-          : ended ? '对话已结束，先继续这段对话'
-          : (state === 'busy' || state === 'confirm') ? '请等本轮对话结束后再转为协作'
-          : '';
         rows.push(ui.row({
           icon: 'spark', tint: 'agy', id: 'menu-promote', label: '转为协作',
-          detail: promoteWhy || '保留上下文，原地升级为多 AI 协作',
-          go: () => {
-            if (promoteWhy) return toast(promoteWhy);
-            p.sheet.push(work.promotePage(of(), team => { if (team && team.id) openTeam(team.id); }));
-          }
+          detail: promoteWhy() || '保留原对话，邀请其他 AI 会审、写审或分工',
+          go: () => promote(p.sheet)
         }));
       }
       if (!ended && (work.has('teams-models') || work.has('chat-params'))) {
@@ -1106,7 +1344,7 @@
       }
       if (!standbyMode) rows.push(ui.row({ icon: 'pen', tint: 'muted', label: '重命名', value: terminal.title || '', go: () => p.sheet.push(renamePage()) }));
       if (terminal.session && !standbyMode) rows.push(ui.row({ icon: 'refresh', tint: 'muted', label: '重启对话', go: () => p.sheet.push(RemoteRestart.page(work, of(), choice => reopen('chat', choice))) }));
-      if (terminal.session && terminal.dir) rows.push(ui.row({ icon: 'term', tint: 'muted', label: '在终端界面中继续', go: () => p.sheet.push(ui.confirm({ title: '在终端界面中继续', text: '同一段对话改在 ' + (TOOLS[terminal.tool] || terminal.tool) + ' 自己的终端界面里继续，之后可以再换回对话。', label: '在终端界面中继续', busy: '正在转到终端…', act: async sheet => { sheet.close(null, true); await inTerminal(); } })) }));
+      if (terminal.session && terminal.dir && ['claude', 'codex'].includes(terminal.tool) && !terminal.empty && !terminal.team) rows.push(ui.row({ icon: 'term', tint: 'muted', label: '在终端界面中继续', go: () => p.sheet.push(ui.confirm({ title: '在终端界面中继续', text: '同一段对话改在 ' + (TOOLS[terminal.tool] || terminal.tool) + ' 自己的终端界面里继续，之后可以再换回对话。', label: '在终端界面中继续', busy: '正在转到终端…', act: async sheet => { sheet.close(null, true); await inTerminal(); } })) }));
       if (ended && terminal.session && !standbyMode) rows.push(ui.row({ icon: 'play', tint: 'good', label: '继续这段对话', act: () => { p.sheet.close(null, true); bridge().again(); } }));
       p.body.append(ui.section('对话', ui.group(...rows)));
       const chosenSkin = saved('skin', 'paper');
@@ -1149,7 +1387,7 @@
   // ---- what the bridge asks of this page
   window.TerminalUI = {
     receive,
-    error: text => toast(text),
+    error: recoverReplacement,
     connection(info) {
       const link = $('link');
       link.hidden = info.state === 'connected' || info.state === 'paused' || (info.state === 'connecting' && !info.reconnects);
@@ -1186,7 +1424,10 @@
     skins: () => [], spacings: () => [], screenText: () => said.innerText
   };
   setInterval(() => {
+    if (document.hidden) return;
     if ($('stands').className === 'busy') $('clock').textContent = worked(Date.now() - (compactSince || since));
+    mine.forEach(p => { if (p.node && p.sentAt && !p.node.classList.contains('failed')) p.node.querySelector('small').textContent = receiptLabel(p); });
+    tasks.forEach(card => { if (!card.event.ended && card.node.isConnected) taskTime(card); });
   }, 1000);
   paint();
   grow();

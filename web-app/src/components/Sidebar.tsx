@@ -109,13 +109,13 @@ export function Sidebar(p: Props) {
   const matchesFilter = (t: Thread) => {
     if (filter === 'attention') return !!t.needs;
     if (filter === 'running') return isRunningThread(t);
-    if (filter === 'open') return isOpenIdleThread(t);
+    if (filter === 'open') return !t.needs && isOpenIdleThread(t);
     if (filter === 'today') return t.at >= today;
     return true;
   };
 
   const runningTotal = p.model.running.length;
-  const openTotal = useMemo(() => p.model.all.filter(isOpenIdleThread).length, [p.model.all]);
+  const openTotal = p.model.open.length;
   const todayTotal = useMemo(() => p.model.all.filter((t) => t.at >= today).length, [p.model.all, today]);
 
   const q = query.trim().toLowerCase();
@@ -160,10 +160,17 @@ export function Sidebar(p: Props) {
     () => found ?? (filter === 'all' ? p.model.all : p.model.all.filter(matchesFilter)),
     [found, p.model.all, filter, today],
   );
-  const scopedEndable = useMemo(
-    () => scopedThreads === p.model.all || !allEndable.length ? allEndable : scopedThreads.filter((t) => canEnd(t).ok),
-    [scopedThreads, p.model.all, allEndable],
-  );
+  const scopedEndable = useMemo(() => {
+    if (!allEndable.length) return allEndable;
+    if (scopedThreads === p.model.all) return allEndable;
+    // Intersect via the small live-endable set instead of calling canEnd() on 5,000 history rows.
+    if (scopedThreads.length > allEndable.length * 4) {
+      const scopedKeys = new Set(scopedThreads.map((t) => t.key));
+      return allEndable.filter((t) => scopedKeys.has(t.key));
+    }
+    const endableKeys = new Set(allEndable.map((t) => t.key));
+    return scopedThreads.filter((t) => endableKeys.has(t.key));
+  }, [scopedThreads, p.model.all, allEndable]);
   const scopedIdleEndable = useMemo(() => scopedEndable.filter(isIdleEndable), [scopedEndable]);
   const scopedActiveEndable = useMemo(() => scopedEndable.filter((t) => !isIdleEndable(t)), [scopedEndable]);
 
@@ -253,7 +260,7 @@ export function Sidebar(p: Props) {
           onClick={(e) => {
             if (pickingActive || e.ctrlKey || e.metaKey || e.shiftKey) {
               p.onPick(t, e.shiftKey, e.shiftKey ? selectionOrder() : undefined);
-            } else p.onOpen(t);
+            } else p.onOpen(p.model.byKey.get(t.waitingTask || '') || t);
           }}
           onContextMenu={(e) => {
             e.preventDefault();
@@ -283,9 +290,12 @@ export function Sidebar(p: Props) {
                 {formatRelativeTime(t.at, now)}
               </span>
             </span>
+            {t.child ? <span class="th-sub">{t.parentThread ? `属于：${t.parentThread.title}` : '历史子任务'}</span>
+              : t.waitingTask ? <span class="th-sub th-need need-confirm">子任务等待确认</span>
+              : t.activeTasks ? <span class="th-sub">{t.activeTasks} 个子任务进行中</span> : null}
             {showSub && (statusWord || t.preview || (showProject && projLabel)) ? (
               <span class="th-sub">
-                {t.needs ? (
+                {t.waitingTask ? null : t.needs ? (
                   <span class={`th-need need-${t.needs}`}>{NEED_WORD[t.needs]}</span>
                 ) : t.busy ? (
                   <span class="th-state st-busy">运行中</span>
@@ -585,9 +595,9 @@ export function Sidebar(p: Props) {
     );
   };
 
-  const allScopedPicked = scopedThreads.length > 0 && scopedThreads.every((t) => p.picked[t.key]);
-  const allIdlePicked = scopedIdleEndable.length > 0 && scopedIdleEndable.every((t) => p.picked[t.key]);
-  const allActivePicked = scopedActiveEndable.length > 0 && scopedActiveEndable.every((t) => p.picked[t.key]);
+  const allScopedPicked = pickingActive && scopedThreads.length > 0 && scopedThreads.every((t) => p.picked[t.key]);
+  const allIdlePicked = pickingActive && scopedIdleEndable.length > 0 && scopedIdleEndable.every((t) => p.picked[t.key]);
+  const allActivePicked = pickingActive && scopedActiveEndable.length > 0 && scopedActiveEndable.every((t) => p.picked[t.key]);
 
   const statusRunEndable = useMemo(() => statusBuckets.run.filter((t) => canEnd(t).ok), [statusBuckets.run]);
   const statusOpenEndable = useMemo(() => statusBuckets.opn.filter((t) => canEnd(t).ok), [statusBuckets.opn]);
@@ -712,12 +722,17 @@ export function Sidebar(p: Props) {
           )}
         </div>
 
-        <div class="side-search-wrap">
+        <div class={`side-search-wrap${query ? ' has-query' : ''}`}>
           <SearchIcon />
           <input
             ref={searchBox}
             type="search"
+            name="rcli-sidebar-search"
             class="side-search"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellcheck={false}
             aria-label="搜索对话、项目、工具或消息"
             placeholder="搜索对话、项目或消息"
             value={query}
@@ -739,7 +754,7 @@ export function Sidebar(p: Props) {
             }}
           />
           {query && (
-            <button type="button" class="search-clear" aria-label="清除搜索" onClick={() => {
+            <button type="button" class="search-clear" aria-label="清除搜索" title="清除搜索 (Esc)" onClick={() => {
               setQuery('');
               searchBox.current?.focus();
             }}>
@@ -749,14 +764,40 @@ export function Sidebar(p: Props) {
         </div>
 
         <div class="side-filters" role="group" aria-label="对话筛选">
-          {filters.map(({ key, name, count }) => (
-            <button key={key} type="button" aria-pressed={filter === key}
-              class={`filter-pill${filter === key ? ' on' : ''}`}
-              onClick={() => changeFilter(filter === key ? 'all' : key)}>
-              {name}{count ? <span class="pill-n">{count}</span> : null}
-            </button>
-          ))}
+          {filters.map(({ key, name, count }) => {
+            const urgentTone = key === 'attention' && urgent.length > 0;
+            const busyTone = key === 'running' && runningTotal > 0;
+            return (
+              <button key={key} type="button" aria-pressed={filter === key}
+                class={`filter-pill${filter === key ? ' on' : ''}${urgentTone ? ' has-urgent' : busyTone ? ' has-busy' : ''}`}
+                onClick={() => changeFilter(filter === key ? 'all' : key)}>
+                {name}{count ? <span class={`pill-n${urgentTone ? ' is-bad' : busyTone ? ' is-busy' : ''}`}>{count}</span> : null}
+              </button>
+            );
+          })}
         </div>
+
+        {(q || filter !== 'all') && (
+          <div class="side-filter-banner" role="status" aria-live="polite">
+            <span class="sfb-text">
+              {q && filter !== 'all'
+                ? `已筛选「${query.trim()}」· ${filterHeading} (${found?.length ?? 0})`
+                : q
+                  ? `正在按「${query.trim()}」筛选左侧列表 (${found?.length ?? 0})`
+                  : `仅显示：${filterHeading}`}
+            </span>
+            <button
+              type="button"
+              class="sfb-reset"
+              onClick={() => {
+                setQuery('');
+                changeFilter('all');
+              }}
+            >
+              显示全部
+            </button>
+          </div>
+        )}
 
         {showLiveBar && (
           <div class="side-live-bar" role="region" aria-label="运行对话快捷管理">
@@ -1046,6 +1087,12 @@ export function Sidebar(p: Props) {
               )}
             </section>
 
+            {p.model.orphans.length > 0 && filter === 'all' && (
+              <details class="side-sec orphan-tasks">
+                <summary>历史子任务（{p.model.orphans.length}）</summary>
+                {rows(p.model.orphans, { showProject: true })}
+              </details>
+            )}
             {p.groupMode === 'project' && filteredLoose.length > 0 && (
               <section class="side-sec">
                 <div class="side-label">

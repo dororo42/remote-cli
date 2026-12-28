@@ -99,6 +99,13 @@ def give_out(args, task):
 
 
 def claude(args):
+    if "/usage" in args:
+        if os.getenv("LIMIT_CASE") == "refresh":
+            record_standin("STANDIN_USAGE_LOG", {"tool": "claude"})
+            time.sleep(.35)
+            reset = time.strftime("%b %d, %I:%M%p", time.localtime(time.time() + 3600))
+            put({"local_command": "usage", "result": "Current session: 100% used · resets " + reset})
+        return
     record_standin("STANDIN_MODEL_LOG", args)
     session = args[args.index("--session-id") + 1] if "--session-id" in args else args[args.index("--resume") + 1]
     transcript = claude_transcript_path(session, os.getcwd())
@@ -110,7 +117,23 @@ def claude(args):
 
     def peer_reply(text):
         peer_turns[0] += 1
-        if "要求改文件" in text:
+        asked = text.splitlines()[-1]
+        record_standin("STANDIN_PEER_LOG", {"event": "asked", "pid": os.getpid(), "question": asked})
+        deep = re.search(r"深读 (\d+) 秒", asked)
+        if deep:        # says something first, looks at a file, and answers after that long unless it is stopped
+            said("初步判断：锁的顺序可能有问题。")
+            use = "toolu_" + uuid.uuid4().hex[:10]
+            put({"type": "assistant", "message": {"id": "msg_" + uuid.uuid4().hex[:12], "content": [{"type": "tool_use", "id": use, "name": "Read", "input": {"file_path": "Peers.cs"}}]}})
+            if "中途退出" in asked:
+                time.sleep(0.5)
+                os._exit(3)
+            if stop.wait(int(deep[1])):
+                record_standin("STANDIN_PEER_LOG", {"event": "stopped", "pid": os.getpid(), "question": asked})
+                return interrupted(use, "interrupted")
+            put({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use, "content": "ok", "is_error": False}]}})
+        if "长回答" in asked:
+            reply = "\n".join("第 %d 条：锁的边界说明🔒。" % n for n in range(1, 701))
+        elif "要求改文件" in text:
             use = "toolu_" + uuid.uuid4().hex[:10]
             put({"type": "assistant", "message": {"id": "msg_" + uuid.uuid4().hex[:12], "content": [{"type": "tool_use", "id": use, "name": "Edit", "input": {"file_path": "a.txt"}}]}})
             req = "req-" + uuid.uuid4().hex[:8]
@@ -175,11 +198,26 @@ def claude(args):
         append_transcript(transcript, {"type": "user", "message": {"role": "user", "content": text}, "sessionId": session, "cwd": os.getcwd()})
         put({"type": "system", "subtype": "init", "session_id": session, "cwd": ".", "tools": ["Bash"]})
         put({"type": "user", "message": {"role": "user", "content": text}, "session_id": session, "uuid": str(uuid.uuid4())})
+        if os.getenv('LIMIT_CASE') and text.startswith('【对话交接】'):
+            said('已接手')
+            put({'type': 'result', 'subtype': 'success', 'result': '已接手', 'session_id': session})
+            return
+        if text.startswith("limit-test-") or text == "继续" and os.getenv("LIMIT_CASE"):
+            soft = text.startswith("limit-test-soft")
+            why = "rate_limit: too many requests" if "rate-only" in text else "Individual quota reached for today"
+            if soft or text == "继续":
+                said(why if soft else "continued once")
+            ok = soft or text == "继续"
+            put({"type": "result", "subtype": "success" if ok else "error_during_execution", "is_error": not ok,
+                 "result": "continued once" if text == "继续" else why, "session_id": session})
+            return
         if "只读请教" in text or "继续请教" in text:
             return peer_reply(text)
         if in_team(text):
             record_standin("STANDIN_CLAUDE_LOG", {"event": "turn", "args": args, "text": text[:160]})
-            reply = "已完成执行成员子任务并自测通过。"
+            reply = ("REVIEW: PASS\n已核对原稿。" if text.startswith("【协作任务 · 独立会审") else
+                     "PANEL: DONE\n已在原对话汇总。" if text.startswith("【协作任务 · 会审主笔") else
+                     "已完成执行成员子任务并自测通过。")
             said(reply)
             put({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": session})
             return
@@ -290,6 +328,58 @@ def codex(args):
             note("item/completed", threadId=state["thread"], turnId=turn_id, item=compact)
         note("item/started", threadId=state["thread"], turnId=turn_id, item={"type": "userMessage", "id": "u-" + uuid.uuid4().hex[:8], "clientId": client, "content": [{"type": "text", "text": text}]})
         record_standin("STANDIN_PROMPT_LOG", {"tool": "codex", "session": state["thread"], "method": state["mode"], "text": text})
+        case = os.getenv("LIMIT_CASE")
+        if case:
+            context = dict(threadId=state["thread"], turnId=turn_id)
+            if case in ("silent", "stop-transfer", "close-transfer"):
+                Path("waiting").touch()
+                return
+            if case == "prose":
+                note("item/started", item=dict(type="agentMessage", id="first", text="You can keep the changes."), **context)
+                time.sleep(.9)
+            if case in ("thinking", "read-first"):
+                if case == "thinking":
+                    note("item/reasoning/summaryTextDelta", itemId="reason", delta="先检查当前改动", **context)
+                    time.sleep(.4)
+                for index, command in enumerate(("cat README.md", "git diff", "git status")):
+                    action = dict(type="read" if not index else "unknown", command=command, path="README.md")
+                    step = dict(type="commandExecution", id=str(index), command=command, commandActions=[action])
+                    note("item/started", item=step, **context)
+                    time.sleep(.32)
+                    note("item/completed", item=dict(step, status="completed", exitCode=0), **context)
+            if case == "approve":
+                state["next"] += 1
+                number, answered = state["next"], threading.Event()
+                waiting[number] = [answered, None]
+                put(dict(id=number, method="item/commandExecution/requestApproval",
+                         params=dict(context, itemId="review", command="git diff")))
+                if not answered.wait(6) or waiting.pop(number)[1].get("decision") != "accept":
+                    return ended("failed", None)
+            if case in ("split", "thought-limit", "activity"):
+                if case == "thought-limit":
+                    for part in ("Individual ", "quota reached"):
+                        note("item/reasoning/summaryTextDelta", itemId="thought", delta=part, **context)
+                        time.sleep(.1)
+                note("item/started", item=dict(type="agentMessage", id="first", text="Individual "), **context)
+                for part in ("quo", "ta ", "reached" if case != "activity" else "review"):
+                    time.sleep(.26)
+                    note("item/agentMessage/delta", itemId="first", delta=part, **context)
+                if case != "activity":
+                    return ended("completed", None)
+            if case == 'race':
+                time.sleep(.5)
+            if case == 'after':
+                note('item/started', threadId=state['thread'], turnId=turn_id,
+                     item={'type': 'fileChange', 'id': 'edit', 'changes': [{'path': 'new.txt'}]})
+                Path('new.txt').write_text('kept', encoding='utf-8')
+            elif case != 'second':
+                note('item/completed', threadId=state['thread'], turnId=turn_id,
+                     item={'type': 'agentMessage', 'id': 'first', 'text': 'Individual quota reached' if case == 'soft-second' else '接着处理'})
+            failed = case in ('after', 'second', 'auto-second')
+            error = {'message': 'quota exceeded' if case != 'after' else 'network offline'} if failed else None
+            note('turn/completed', threadId=state['thread'], turn={'id': turn_id, 'status': 'failed' if failed else 'completed', 'error': error, 'items': []})
+            state['turn'] = ''
+            return
         append_transcript(state["transcript"], {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}})
         if "只读请教" in text or "继续请教" in text:
             state["peer_turns"] += 1
@@ -310,7 +400,11 @@ def codex(args):
             return ended("completed", None)
         if in_team(text):
             msg_id = "msg_" + uuid.uuid4().hex[:10]
-            if text.startswith("【子任务结果】"):
+            if text.startswith("【协作任务 · 独立会审"):
+                reply = "REVIEW: PASS\n已核对表图。"
+            elif text.startswith("【协作任务 · 会审主笔"):
+                reply = "PANEL: DONE\n已在原对话汇总。"
+            elif text.startswith("【子任务结果】"):
                 reply = "成员的改动已合并，检查全部通过。"
             elif "【协作任务 · 领队】" in text or "【用户补充】" in text:
                 reply = give_out(args, {"task": "实现并自测目标改动", "title": "实现", "kind": "ui"})
@@ -404,7 +498,21 @@ def codex(args):
             override = os.environ.get("STANDIN_CODEX_CONFIG_FILE")
             cfg = json.loads(Path(override).read_text(encoding="utf-8")) if override and Path(override).exists() else {}
             put({"id": number, "result": {"config": cfg}})
+        elif method == "account/read" and os.getenv("LIMIT_CASE"):
+            put({"id": number, "result": {"account": {"type": "chatgpt"}}})
+        elif method == "account/rateLimits/read" and os.getenv("LIMIT_CASE"):
+            primary = dict(usedPercent=100 if os.getenv("LIMIT_CASE") == "auto-second" else 18,
+                           windowDurationMins=300, resetsAt=int(time.time()) + 3600)
+            put({"id": number, "result": {"rateLimits": {"primary": primary}}})
         elif method in ("thread/start", "thread/resume"):
+            if os.getenv("LIMIT_CASE") == "exit":
+                os._exit(2)
+            if params.get("model") == "test-slow" and os.environ.get("STANDIN_WAITING"):
+                Path(os.environ["STANDIN_WAITING"]).touch()
+                time.sleep(10)
+            if params.get("model") and params["model"] == os.environ.get("STANDIN_REFUSE_MODEL"):
+                put({"id": number, "error": {"code": -32602, "message": "model refused"}})
+                continue
             state["sandbox"] = params.get("sandbox") or ""
             state["cwd"] = params.get("cwd") or os.getcwd()
             state["mode"] = method
@@ -511,13 +619,16 @@ def agy(args):
             return ended(number, "end_turn", None)
         if "调用请教" in text:
             call = "call_" + uuid.uuid4().hex[:10]
-            inp = {"tool": "codex", "question": "边界条件对吗？"}
-            update(sessionUpdate="tool_call", toolCallId=call, name="ask_ai", kind="other", status="pending", title="ask_ai", rawInput=inp, args=inp)
+            # as agy 1.6.4 does it: the file that describes the tool is read first, then the tool is called by way of another
+            described = {"Path": "mcp\\remote_ai\\ask_ai.json"}
+            update(sessionUpdate="tool_call", toolCallId=call + "-read", name="read_file", kind="read", status="completed", title="File mcp/remote_ai/ask_ai.json", rawInput=described, args=described)
+            inp = {"ServerName": "remote_ai", "ToolName": "ask_ai", "Arguments": {"tool": "codex", "question": "边界条件对吗？"}}
+            update(sessionUpdate="tool_call", toolCallId=call, name="call_mcp_tool", kind="execute", status="pending", title="MCP Tool ask_ai", rawInput=inp, args=inp)
             state["next"] += 1
             asked, ev = 9000 + state["next"], threading.Event()
             waiting[asked] = [ev, None]
             put({"jsonrpc": "2.0", "id": asked, "method": "session/request_permission", "params": {"sessionId": state["session"],
-                 "toolCall": {"toolCallId": call, "kind": "other", "name": "ask_ai", "title": "ask_ai", "rawInput": inp},
+                 "toolCall": {"toolCallId": call, "kind": "execute", "name": "call_mcp_tool", "title": "MCP Tool ask_ai", "rawInput": inp},
                  "options": [{"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"}, {"optionId": "cancel", "name": "Reject", "kind": "reject_once"}]}})
             ev.wait(10)
             outcome = (waiting.pop(asked)[1] or {}).get("outcome") or {}
@@ -576,6 +687,8 @@ def agy(args):
                 capabilities["promptCapabilities"] = {"image": True}
             put({"jsonrpc": "2.0", "id": number, "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
         elif method == "session/new":
+            if os.environ.get("STANDIN_DELAY_SESSION"):
+                time.sleep(5)
             state["mcp"] = params.get("mcpServers") or []
             state["session"] = str(uuid.uuid4())
             result = {"sessionId": state["session"]}

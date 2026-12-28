@@ -1,5 +1,5 @@
 import { normalizeMs } from './time';
-import { toolLabel, toolShort, type DeviceInfo, type SessionEntry, type TeamCardEntry, type TerminalEntry } from './types';
+import { toolPolicy, toolLabel, toolShort, type DeviceInfo, type SessionEntry, type TeamCardEntry, type TerminalEntry } from './types';
 
 /**
  * One conversation, wherever it runs. A conversation is its tool and its id in that tool; the terminals the computer
@@ -33,28 +33,58 @@ export function isChatTool(tool: string, features?: readonly string[]): boolean 
   return features.includes('chat') && features.includes(req);
 }
 
+export function teamToolsFor(device: DeviceInfo | null): string[] {
+  const tools = (device?.tools || []).filter(tool => tool !== 'shell' && toolPolicy.visible(device, tool));
+  const features = device?.features || [];
+  const flagged = tools.filter(tool => features.includes(`${tool}-team`));
+  return flagged.length ? flagged : tools.filter(tool => isChatTool(tool, features));
+}
+
+export function promotionBlock(t: Thread, device: DeviceInfo | null): string {
+  if (t.team) return '这段对话已在协作中';
+  if (!device?.online || !device.enabled) return '请先连接电脑并开启远控';
+  if (!device.features?.includes('teams-promote')) return '请更新支持转为协作的电脑端和中转';
+  if (!t.project || !device.workspaces.includes(t.project)) return '请先关联项目文件夹';
+  if (t.runtime === 'elsewhere') return '请先接管到这里';
+  if (t.runtime === 'screen') return '请先切换到对话界面';
+  if (t.worktree) return '当前在独立工作区，协作成员无法读取同一份文件';
+  if (device.max_mode === 'read' || t.terminal?.mode === 'read') return '只读对话不能担任主笔或领队';
+  if (t.runtime === 'idle' && (!t.session || !isChatTool(t.tool, device.features))) return '这段对话无法继续';
+  const tools = teamToolsFor(device);
+  if (!tools.includes(t.tool) || tools.length < 2) return '需要当前 AI 和另一款支持协作的工具';
+  return '';
+}
+
 export type Runtime = 'chat' | 'screen' | 'elsewhere' | 'idle';
 export type Needs = 'confirm' | 'failed' | 'done' | null;
 export type ThreadBucket = 'attention' | 'running' | 'open' | 'saved';
 
 export function threadBucket(t: Thread): ThreadBucket {
   if (t.needs === 'confirm' || t.needs === 'failed') return 'attention';
-  if (t.busy) return 'running';
+  if (t.busy || t.activeTasks) return 'running';
   if (t.needs === 'done') return 'attention';
   if (t.runtime !== 'idle') return 'open';
   return 'saved';
 }
 
 export function isRunningThread(t: Thread): boolean {
-  return t.busy;
+  return !t.waitingTask && (t.busy || !!t.activeTasks);
 }
 
 export function isOpenIdleThread(t: Thread): boolean {
-  return t.runtime !== 'idle' && !t.busy;
+  return t.runtime !== 'idle' && !t.busy && !t.activeTasks;
 }
 
 export interface Thread {
+  child?: SessionEntry['child'];
+  parentThread?: Thread;
+  waitingTask?: string;
+  activeTasks?: number;
   key: string;
+  /** Canonical logical thread id when linked across AI/model switches (empty when standalone). */
+  threadId?: string;
+  /** Ordered AI/model transitions in this conversation when switched in-place. */
+  chain?: Array<{ tool: string; model?: string }>;
   tool: string;
   session: string;
   title: string;
@@ -90,6 +120,7 @@ export interface ProjectGroup {
 
 export interface ThreadModel {
   all: Thread[];
+  orphans: Thread[];
   byKey: Map<string, Thread>;
   byTerminal: Map<string, Thread>;
   search: ReturnType<typeof threadSearchIndex>;
@@ -124,24 +155,38 @@ function plain(text: string): string {
     .trim();
 }
 
-export function threadKey(tool: string, session: string, terminalId: string): string {
-  return session ? `${tool}:${session}` : `t:${terminalId}`;
+export function threadKey(tool: string, session: string, terminalId: string, threadId = ''): string {
+  const cleanTid = threadId ? threadId.trim().toLowerCase() : '';
+  if (cleanTid) return cleanTid;
+  return session ? `${tool}:${session.toLowerCase()}` : `t:${terminalId}`;
 }
 
 /** Each snapshot owns its index so a renamed conversation or a new preview is immediately searchable. */
 export function threadSearchIndex(threads: Thread[]) {
-  const text: string[] = [];
+  const titleLower: string[] = new Array(threads.length);
+  const text: string[] = new Array(threads.length);
   return (query: string, limit = Infinity) => {
-    const terms = query.trim().toLowerCase().split(/\s+/);
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return threads.slice(0, limit);
+    const terms = trimmed.split(/\s+/);
+    const single = terms.length === 1;
+    const first = terms[0];
     const found: Thread[] = [];
     for (let i = 0; i < threads.length && found.length < limit; i++) {
       const t = threads[i];
-      if (terms.length === 1 && t.title.includes(terms[0])) {
-        found.push(t);
-        continue;
+      if (single) {
+        const tl = titleLower[i] ?? (titleLower[i] = t.title.toLowerCase());
+        if (tl.includes(first)) {
+          found.push(t);
+          continue;
+        }
       }
-      const fields = text[i] ??= [t.title, t.project, t.folder, t.preview, t.tool, toolLabel(t.tool)].join('\n').toLowerCase();
-      if (terms.every((term) => fields.includes(term))) found.push(t);
+      const fields =
+        text[i] ??
+        (text[i] = [titleLower[i] ?? (titleLower[i] = t.title.toLowerCase()), t.project, t.folder, t.preview, t.child?.said, t.child?.title, t.parentThread?.title, t.tool, toolLabel(t.tool)]
+          .join('\n')
+          .toLowerCase());
+      if (single ? fields.includes(first) : terms.every((term) => fields.includes(term))) found.push(t);
     }
     return found;
   };
@@ -156,40 +201,70 @@ export function buildThreads(
   now = Date.now(),
 ): ThreadModel {
   const byKey = new Map<string, Thread>();
+  const bySessionKey = new Map<string, Thread>();
   const byTerminal = new Map<string, Thread>();
   const shells: TerminalEntry[] = [];
 
+  // Map record metadata ahead of time so a terminal and its record always share the same canonical thread_id.
+  const recordBySession = new Map<string, SessionEntry>();
+  for (const s of records) {
+    if (s.id) recordBySession.set(`${s.tool}:${s.id.toLowerCase()}`, s);
+  }
+
   // Terminals first: a running one is how its conversation runs now; of ended ones the relay keeps the last.
   const ordered = [...terminals].sort((a, b) => Number(LIVE(b)) - Number(LIVE(a)) || b.created - a.created);
-  // A task another conversation gave out is found in that conversation's card, unless it waits for the user.
-  const ids = new Set(terminals.map((t) => t.id));
-  const givenOut = new Set(terminals.filter((t) => t.parent && ids.has(t.parent) && t.status !== 'confirm').map((t) => t.id));
   for (const t of ordered) {
     if (t.tool === 'shell') {
       if (LIVE(t)) shells.push(t);
       continue;
     }
-    const key = threadKey(t.tool, t.session || '', t.id);
-    if (byKey.has(key)) continue;
-    const seenAt = Math.max(seen[key] || 0, seen[`t:${t.id}`] || 0, normalizeMs(t.seen_at));
+    const skey = t.session ? `${t.tool}:${t.session.toLowerCase()}` : '';
+    const rec = skey ? recordBySession.get(skey) : undefined;
+    const canonicalTid = (t.thread_id || rec?.thread_id || '').trim().toLowerCase();
+    const key = threadKey(t.tool, t.session || '', t.id, canonicalTid);
+    const existing = byKey.get(key) || (skey ? bySessionKey.get(skey) : undefined);
+    if (existing) {
+      byTerminal.set(t.id, existing);
+      continue;
+    }
+    const seenAt = Math.max(seen[key] || 0, skey ? seen[skey] || 0 : 0, seen[`t:${t.id}`] || 0, normalizeMs(t.seen_at));
     const thread = fromTerminal(key, t, seenAt, now);
+    if (canonicalTid) thread.threadId = canonicalTid;
+    if (t.chain?.length) thread.chain = t.chain;
+    else if (rec?.chain?.length) thread.chain = rec.chain;
     byKey.set(key, thread);
+    if (skey) bySessionKey.set(skey, thread);
     byTerminal.set(t.id, thread);
   }
 
   for (const s of records) {
     if (s.hidden) continue;
-    const key = threadKey(s.tool, s.id, '');
-    const known = byKey.get(key);
-    const seenAt = Math.max(seen[key] || 0, known?.terminal ? seen[`t:${known.terminal.id}`] || 0 : 0);
+    const skey = `${s.tool}:${s.id.toLowerCase()}`;
+    const canonicalTid = (s.thread_id || '').trim().toLowerCase();
+    const key = threadKey(s.tool, s.id, '', canonicalTid);
+    const known = byKey.get(key) || bySessionKey.get(skey);
+    const seenAt = Math.max(seen[key] || 0, seen[skey] || 0, known?.terminal ? seen[`t:${known.terminal.id}`] || 0 : 0);
     if (known) {
-      known.record = s;
-      known.pinned = Boolean(s.pinned);
-      if (known.runtime === 'idle' || (known.terminal && !LIVE(known.terminal))) applyRecord(known, s, seenAt, now);
-      if (!known.title || known.title === toolShort(known.tool)) known.title = s.title || known.title;
+      // Only attach/apply record if it belongs to the active segment (or the terminal is ended), so a superseded
+      // source record never overwrites an active handed-over terminal's status/tool.
+      const sameSegment = known.tool === s.tool && known.session.toLowerCase() === s.id.toLowerCase();
+      if (sameSegment) {
+        known.record = s;
+        if (!known.team && s.team) known.team = s.team;
+        if (s.pinned) known.pinned = true;
+        if (known.runtime === 'idle' || (known.terminal && !LIVE(known.terminal))) applyRecord(known, s, seenAt, now);
+        if (!known.title || known.title === toolShort(known.tool)) known.title = s.title || known.title;
+      } else {
+        if (!known.pinned && s.pinned) known.pinned = true;
+        if (!known.title || known.title === toolShort(known.tool)) known.title = s.title || known.title;
+      }
+      if (!known.chain?.length && s.chain?.length) known.chain = s.chain;
+      bySessionKey.set(skey, known);
       continue;
     }
     const thread = blank(key, s.tool, s.id);
+    if (canonicalTid) thread.threadId = canonicalTid;
+    if (s.chain?.length) thread.chain = s.chain;
     thread.record = s;
     thread.title = s.title || toolShort(s.tool);
     thread.project = s.dir || '';
@@ -198,10 +273,35 @@ export function buildThreads(
     thread.team = s.team || '';
     applyRecord(thread, s, seenAt, now);
     byKey.set(key, thread);
+    bySessionKey.set(skey, thread);
   }
 
-  // (opened from the card; not listed)
-  const all = [...byKey.values()].filter((t) => !(t.terminal && givenOut.has(t.terminal.id))).sort(order);
+  // Resolve the durable edge after merging records and terminals. Keep children addressable by key.
+  const tasks: Thread[] = [];
+  for (const t of byKey.values()) {
+    const live = t.terminal;
+    t.child = live?.child || t.record?.child;
+    if (!t.child && (live?.parent || live?.task || t.record?.kind === '子任务')) {
+      t.child = { task_id: live?.task || t.session || t.key, state: t.busy ? 'running' : 'history' };
+    }
+    if (t.child) tasks.push(t);
+  }
+  for (const task of tasks) {
+    const link = task.child!;
+    const parent = bySessionKey.get(`${link.parent_tool}:${link.parent_session?.toLowerCase()}`) || byTerminal.get(task.terminal?.parent || '');
+    if (!parent || parent.child) continue;
+    task.parentThread = parent;
+    if (task.needs === 'confirm') {
+      parent.needs = 'confirm';
+      parent.waitingTask = task.key;
+    }
+    if (task.busy || task.needs === 'confirm' || (task.runtime === 'chat' && link.state === 'running')) {
+      parent.activeTasks = (parent.activeTasks || 0) + 1;
+    }
+  }
+  const all = [...byKey.values()].filter((t) => !t.child).sort(order);
+  const orphans = tasks.filter((t) => !t.parentThread).sort(order);
+  const search = threadSearchIndex([...all, ...tasks]);
   const urgent: Thread[] = [];
   const running: Thread[] = [];
   const done: Thread[] = [];
@@ -223,7 +323,7 @@ export function buildThreads(
   for (const t of all) {
     t.preview = plain(t.preview);
     if (t.needs === 'confirm' || t.needs === 'failed') urgent.push(t);
-    else if (t.busy) running.push(t);
+    else if (t.busy || t.activeTasks) running.push(t);
     else if (t.needs === 'done') done.push(t);
     else if (t.runtime !== 'idle') open.push(t);
     else saved.push(t);
@@ -240,8 +340,8 @@ export function buildThreads(
       g.done++;
       g.attention++;
     }
-    if (t.busy) g.busy++;
-    else if (t.runtime !== 'idle') g.open++;
+    if (!t.waitingTask && (t.busy || t.activeTasks)) g.busy++;
+    else if (!t.waitingTask && t.runtime !== 'idle') g.open++;
     g.latestAt = Math.max(g.latestAt, t.at);
   }
   for (const card of device?.team_cards || []) {
@@ -258,7 +358,7 @@ export function buildThreads(
   );
 
   return {
-    all, byKey, byTerminal, search: threadSearchIndex(all), urgent, done, attention: [...urgent, ...done],
+    all, orphans, byKey, byTerminal, search: (q, limit) => q.trim() ? search(q, limit) : all.slice(0, limit), urgent, done, attention: [...urgent, ...done],
     running, open, saved, projects, loose, shells,
   };
 }

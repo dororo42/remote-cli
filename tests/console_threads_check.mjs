@@ -27,6 +27,31 @@ const device = {
   tools: ['claude', 'codex'],
 };
 
+{
+  const parent = {tool:'claude',id:'a',title:'报告',dir:'alpha',updated:NOW};
+  const child = {tool:'codex',id:'b',title:'核对数字',dir:'alpha',updated:NOW,
+    child:{parent_tool:'claude',parent_session:'a',task_id:'abcd1234',state:'completed',said:'总计无误'}};
+  const orphan = {...child,id:'c',child:{...child.child,parent_session:'missing'}};
+  const m = buildThreads(device, [], [parent,child,orphan], {}, {}, NOW);
+  assert.equal(m.all.length,1,'history must not promote delegated tasks');
+  assert.equal(m.orphans.length,1);
+  assert.equal(m.search('核对数字')[0].parentThread?.title,'报告');
+  assert.equal(m.search('总计无误').length,2);
+  const t = {id:'parent',state:'running',status:'idle',session:'a',tool:'claude',dir:'alpha',form:'chat'};
+  const task = {...t,id:'child',parent:t.id,task:'abcd1234',status:'confirm',tool:'codex',session:'b'};
+  const live = buildThreads(device, [t,task], [parent,child], {}, {}, NOW);
+  assert.equal(live.all.length,1);
+  assert.equal(live.urgent[0].terminal.id,'parent');
+  assert.equal(live.byTerminal.get('child').parentThread,live.urgent[0]);
+  assert.equal(live.urgent[0].waitingTask,live.byTerminal.get('child').key);
+  const oldRelay = buildThreads(device, [], [parent,{...child,child:undefined,kind:'子任务'}], {}, {}, NOW);
+  assert.equal(oldRelay.orphans.length,1);
+  assert.equal(oldRelay.search('').length,1);
+  const oldComputer = buildThreads(device, [t,task], [parent], {}, {}, NOW);
+  assert.equal(oldComputer.all.length,1);
+  assert.equal(oldComputer.urgent[0].waitingTask,oldComputer.byTerminal.get('child').key);
+}
+
 // 1. Retained idle Codex Desktop sessions (now: false, status: 'waiting') must never flood "已完成" on fresh login.
 {
   const records = Array.from({ length: 12 }, (_, i) => ({
@@ -340,4 +365,58 @@ const device = {
   assert.equal(model.search('output').length, 1);
 }
 
-console.log('console_threads_check: all 9 suites passed');
+// Logical thread deduplication across AI/model switches & legacy split records:
+// closed Claude terminal + stale Claude session + active Codex terminal sharing thread_id merge into ONE thread.
+{
+  const sidA = '11111111-2222-4333-8444-aaaaaaaaaaaa';
+  const sidB = '22222222-3333-4444-8555-bbbbbbbbbbbb';
+  const tid = `claude:${sidA}`;
+  const chain = [{ tool: 'claude', model: 'opus' }, { tool: 'codex', model: 'gpt-5.4' }];
+  const oldClosed = {
+    id: 'a'.repeat(32), tool: 'claude', dir: 'alpha', folder: 'D:/alpha',
+    title: '优化 Remote AI', state: 'closed', phase: 'ended', form: 'chat',
+    session: sidA, thread_id: tid, created: NOW - 60000, phase_at: NOW - 30000, seq: 5,
+  };
+  const activeCodex = {
+    id: 'b'.repeat(32), tool: 'codex', dir: 'alpha', folder: 'D:/alpha',
+    title: '优化 Remote AI', state: 'running', phase: 'busy', status: 'busy', form: 'chat',
+    session: sidB, model: 'gpt-5.4', thread_id: tid, chain, created: NOW - 10000, phase_at: NOW, seq: 9,
+  };
+  const legacyClaudeRecord = {
+    id: sidA, tool: 'claude', dir: 'alpha', folder: 'D:/alpha',
+    title: '优化 Remote AI', updated: NOW - 30000, live: false, pinned: true, thread_id: tid,
+  };
+  const activeCodexRecord = {
+    id: sidB, tool: 'codex', dir: 'alpha', folder: 'D:/alpha',
+    title: '优化 Remote AI', updated: NOW, live: true, status: 'busy', thread_id: tid, chain,
+  };
+  const model = buildThreads(device, [oldClosed, activeCodex], [legacyClaudeRecord, activeCodexRecord], {}, {}, NOW);
+  assert.equal(model.all.length, 1, 'split segments must merge into exactly one logical thread');
+  const only = model.all[0];
+  assert.equal(only.key, tid);
+  assert.equal(only.tool, 'codex');
+  assert.equal(only.session, sidB);
+  assert.equal(only.busy, true);
+  assert.equal(only.pinned, true, 'root pin flag preserved across merge');
+  assert.equal(only.chain.length, 2);
+  assert.equal(model.byTerminal.get(oldClosed.id), only);
+  assert.equal(model.byTerminal.get(activeCodex.id), only);
+}
+
+const tasksBundle = await esbuild.build({entryPoints:[path.join(root,'web-app/src/runtime/taskMessages.ts')],bundle:true,format:'esm',write:false});
+const { taskMessages } = await import('data:text/javascript;base64,'+Buffer.from(tasksBundle.outputFiles[0].text).toString('base64'));
+const workers = Array.from({length:10}, (_,i) => ({tool:'claude',key:`w${i}`,title:`校验${i}`,child:{task_id:`0000000${i}`,state:'completed'}}));
+const returned = (i, text) => ({role:'relayed',id:`r${text}`,text:`【子任务结果】\n## 子任务 0000000${i}（Claude · 校验${i}）已完成\n${text}`});
+const last = {role:'assistant',id:'end',text:'最新回复'};
+const recent = [returned(0,'新结果'),last];
+const part = taskMessages(recent,workers);
+assert.equal(part.at(-1),last,'older workers should never follow the latest answer');
+assert.equal(part.length,2);
+const steps = [{role:'tool',id:'step',title:'派给 Claude',output:'已派出子任务 00000009（Claude）'}];
+const full = taskMessages([returned(0,'原结果'),...steps,...workers.slice(1,9).map((_,i)=>returned(i+1,String(i))),...recent],workers);
+assert.equal(full.length,11);
+assert.equal(full[0].task.result,'新结果');
+assert.equal(full[1].task.task_id,'00000009');
+assert.equal(full.at(-1),last);
+assert.equal(new Set(full.slice(0,10).map(x=>x.task.task_id)).size,10);
+console.log('console_threads_check: thread suites, 10 tasks, repeated returns and partial history passed');
